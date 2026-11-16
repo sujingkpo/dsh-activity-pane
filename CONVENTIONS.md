@@ -24,14 +24,14 @@ owner: agent 主笔，项目属主审批
 
 ## AgentMap 本地参数
 
-- agentmap 规范版本: 6
+- agentmap 规范版本: 10
 
 - 方案研判: 关闭 <!-- 方案研判闸口：开启后 major 档 task 立项前须按研判标准向东家展示分叉点清单并停等确认；lint 校验 major 档 task 收敛方案含分叉点条目或「无分叉点:」行，依赖声明文件变更须有含「依赖决策:」行的 task 承接 -->
 - 语义行阈值: 50 <!-- 代码审核分档阈值：task 的语义行数（剥离注释与空行后的 diff 增删合计）≤此值为 minor 档 -->
 - 语义行排除路径: `*-lock.*`, `yarn.lock`, `*.min.js`, `*.min.css`, `dist/`, `build/`, `*.snap`, `*.pb.go`, `*_pb2.py`, `.dsh-plugin/` <!-- 语义行数不计入这些 lockfile 与生成物路径（glob）；.dsh-plugin/ 为 scripts/build-client.mjs 生成物，与 src 同步由 pre-commit 门禁字节级保证 -->
 - 累计审计 task 间隔: 10 <!-- 自累计审计复位点起 completed task 达此数即须开累计审计 task -->
 - 累计审计行数间隔: 800 <!-- 窗口全部提交（含短路改动）语义行合计达此数即须开累计审计 task，与 task 间隔先到先触发 -->
-- 累计审计复位点: T-186 <!-- 升级登记：窗口自升级前最后一个 completed task 起算；每次累计审计收尾提交更新 -->
+- 累计审计复位点: T-190 <!-- 累计审计收口：窗口 e1a1c24→T-190 覆盖 T-186 关闭与 SOLUTION 同步、T-188 busy/acks 通道增量化全链五笔、T-189 时钟局部刷新实现链三笔，语义行 888≥800 触发；每次累计审计收尾提交更新 -->
 - 关键路径: 无 <!-- glob 列表，diff 命中即须 major 档；示例：`src/auth/**`, `src/billing/**`；「无」表示未登记 -->
 - 需求组 01: 用户
 - 需求组 02: 维护者

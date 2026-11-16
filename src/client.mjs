@@ -14,11 +14,16 @@
 // 运行状态面与 eventSource 日志窗口）+ 可选 `modelDirectories` 目录 store 订阅
 // （模型选择实时更新），不依赖任何第三方插件数据路由，也不做状态轮询。
 //
-// 会话代际生命周期（dsh 0.2.0，T-170）：`binding()` 只借用已保留代际，插件经
+// 生命周期（dsh 0.2.0，T-170）：`binding()` 只借用已保留代际，插件经
 // `sessions.retain(target, { source: "dsh-activity-pane" })` 显式持有可见卡片的
 // 会话引用（子代理以 `sessions.subagentAddress()` 解析的持久父地址为 target），
 // `reference.ready` 落定后接线 binding.eventSource 日志窗口与 session 运行态订阅；
 // 引用随可见性 prune、紧凑档拆窗、服务代际更替与卸载释放。
+//
+// 回前台自愈（R-01-001/AC-03）：acks/busy 自建 SSE 无条件重建 + 渲染管线补齐 +
+// 隐藏时长达到阈值时经软依赖 `connection.reconnect()` 请求壳层重建连接——移动挂起
+// 后壳层 gateway 半开死连接无法自检，壳层推送通道（卡片运行状态的唯一来源）的
+// 收敛由本通道兜底（R-01-002/AC-12 同族失效的壳层侧补位）。
 
 const name = "dsh-activity-pane";
 // remote.session：会话 RPC（目录/日志分页）经 api-remotes 的点分命名空间注入
@@ -53,9 +58,12 @@ const MOBILE_BREAKPOINT = "767px";
 /** 运行卡时钟：只要存在运行中会话，就以该周期刷新时长显示。 */
 const CLOCK_MS = 1000;
 /** 渲染与流式派生的最小合并间隔：事件密集（流式输出）时把渲染/派生频率硬顶在
- *  10Hz——事件率随宿主流式 chunk 数增长，显示粒度（秒级时长、块级时间线）无感，
- *  而渲染与 O(日志窗口) 派生不再随刷新率（移动端 120Hz）与事件率线性放大（T-127）。 */
-const SYNC_MIN_INTERVAL_MS = 100;
+ *  4Hz——事件率随宿主流式 chunk 数增长，显示粒度（秒级时长走独立 1Hz 时钟、块级
+ *  时间线 4Hz 粒度无感）不受影响，而渲染与 O(日志窗口) 派生不再随刷新率与事件率
+ *  线性放大（T-127 立项 10Hz；T-185 实测长窗口会话并发流式下折叠占单核 86%
+ *  ——活实例 CPU 115.5% × 折叠占比 74.3% 折算——250ms 为折叠频率与流式呈现
+ *  粒度的再平衡点，增量派生落地后可回调）。 */
+const SYNC_MIN_INTERVAL_MS = 250;
 /** 历史卡相对时间与等待卡状态年龄的刷新周期；无需每秒重绘整列。 */
 const RECENT_TIME_REFRESH_MS = 60_000;
 /** 角标弹窗的三组固定构成（顺序即文档序，段头文案与骨架、渲染共用同一处口径）。 */
@@ -140,6 +148,16 @@ const PANE_SETTINGS_CSS = `
 .dap-settings-card-note { margin: 0; font-size: 12px; line-height: 1.6; color: var(--dsw-alias-label-tertiary, rgba(128, 128, 128, 0.9)); }
 .dap-settings-card-error { margin: 0; font-size: 12px; line-height: 1.6; color: var(--dsw-alias-state-error-primary, #d9534f); }
 `;
+/** 回前台壳层连接重建的最小隐藏时长（R-01-001/AC-03 回归修复，T-191）：移动 PWA 挂起
+ *  期间壳层 gateway 连接被系统/中间链路掐断，恢复后常呈半开死形态——无 close 事件、
+ *  无 online 事件（解锁不触发网络状态翻转），壳层连接层无心跳与可见性处理，推送永久
+ *  停滞（与 acks 通道 R-01-002/AC-12 同族失效，但壳层数据通道不经插件自建 SSE）。
+ *  窗格在 visible 边沿主动请求 `connection.reconnect()` 兜底重建：generation 中止重建
+ *  驱动壳层会话控制流 restart() 重发全量快照，半开与 CLOSED 一并收敛；对健康连接等价
+ *  于壳层对 online 事件的既有反应。阈值避开短切 tab 的无谓重连。 */
+const RESUME_RECONNECT_MIN_HIDDEN_MS = 30_000;
+/** 同一恢复沿去重窗口：visibilitychange 与 bfcache pageshow 可能相继到达，只重建一次。 */
+const RESUME_RECONNECT_DEDUPE_MS = 2_000;
 
 const CSS = `
 [data-dsh-activity-pane] {
@@ -1956,6 +1974,14 @@ function getSnapshot(service, key) {
 	}
 }
 
+/** 页面隐藏判定（T-181 ③）：时钟类自驱动与流式派生折叠在隐藏页停摆——时长显示
+ *  不可见，渲染管线经 rAF 挂起本就不消费派生结果；可见性恢复经 visibilitychange →
+ *  resumeRenderPipeline 补一轮渲染并按需重启。自门控不依赖浏览器对隐藏页的定时器
+ *  豁免行为（版本间可能收紧）。 */
+function pageHidden() {
+	return typeof document !== "undefined" && document.hidden === true;
+}
+
 function schedule(callback) {
 	if (typeof window.requestAnimationFrame === "function") {
 		window.requestAnimationFrame(callback);
@@ -1990,15 +2016,28 @@ function livenessFromSnapshot(snap) {
 	return { startTime };
 }
 
-/** 历史卡时间同时给出本地绝对日期时分与相对年龄；跨年份的绝对日期带年份。 */
+/** 历史卡时间同时给出本地绝对日期时分与相对年龄；跨年份的绝对日期带年份。
+ *  格式化结果按「时刻+分钟桶」缓存（T-183）：每次交付对每张历史卡重复格式化
+ *  同一 activityAt，字符串在分钟粒度内恒定——有界 Map 命中即返回，超界整表
+ *  清空（相对年龄按分钟分级，分钟桶翻转时自然失效重算）。 */
+const recentTimeCache = new Map();
 function fmtRecentTime(ts, now = Date.now()) {
 	try {
 		const value = Number(ts);
 		const current = Number(now);
+		const cacheKey = `${value}:${Math.floor(current / 60_000)}`;
+		const cached = recentTimeCache.get(cacheKey);
+		if (cached !== undefined) return cached;
 		const absolute = fmtAbsoluteDateTime(ts, now);
-		if (!absolute) return "";
-		const relative = fmtRelativeAge(current - value);
-		return relative ? `最后活动 · ${absolute} · ${relative}` : `最后活动 · ${absolute}`;
+		const formatted = absolute
+			? (() => {
+					const relative = fmtRelativeAge(current - value);
+					return relative ? `最后活动 · ${absolute} · ${relative}` : `最后活动 · ${absolute}`;
+				})()
+			: "";
+		if (recentTimeCache.size >= 256) recentTimeCache.clear();
+		recentTimeCache.set(cacheKey, formatted);
+		return formatted;
 	} catch {
 		return "";
 	}
@@ -2123,6 +2162,12 @@ function apply(ctx) {
 	let workspaceUnsubscribe = null;
 	let pendingUnsubscribe = null;
 	let jobsUnsubscribe = null;
+	// jobs 快照的窗格相关签名基线（T-181 ①）：脏检查跳过签名不变的推送帧。
+	let lastJobsSignature = null;
+	/** jobs 快照 rows 读取单点（T-181 ①）：订阅回调与基线重置共用同一取法。 */
+	const jobsRowsOf = () => jobs?.state?.getSnapshot?.()?.rows ?? null;
+	// jobs 订阅差集的快照引用基线（T-183）：同快照引用下 ids 集合不变，免逐帧重建。
+	let lastJobsWatchSnapshot = null;
 	let clockTimer = null;
 	let recentTimeTimer = null;
 	let syncScheduled = false;
@@ -2139,6 +2184,10 @@ function apply(ctx) {
 	// E2E-only deterministic seams（T-089/T-090）：显式 URL fragment 最多把本页首次列表 ready 呈现
 	// 或正式 models RPC 延后 1s；列表延迟从首个窗格 render 开始计时，避免宿主启动耗时
 	// 把 pending 观察窗口提前消耗；默认路径为 0，不伪造服务响应、快照或生产时序。
+	// dap-e2e-resume-reconnect-ms（T-191）：把回前台壳层连接重建的隐藏时长阈值覆盖为
+	// 0–3_600_000ms，使「观测到 hidden 边沿且隐藏达阈值」的断言可在 e2e 内到达；参数
+	// 缺失（get 返回 null）不构成覆盖——生产门控语义不变。合成 hidden→visible 对的
+	// 时长由 spec 以 stub document.visibilityState 承载。
 	const e2eParams = new URLSearchParams(window.location.hash.slice(1));
 	const requestedListDelay = Number(e2eParams.get("dap-e2e-list-delay"));
 	const e2eListDelayMs = Number.isFinite(requestedListDelay) && requestedListDelay > 0
@@ -2148,6 +2197,14 @@ function apply(ctx) {
 	const e2eModelDelayMs = Number.isFinite(requestedModelDelay) && requestedModelDelay > 0
 		? Math.min(requestedModelDelay, 1_000)
 		: 0;
+	const requestedResumeReconnectRaw = e2eParams.get("dap-e2e-resume-reconnect-ms");
+	const requestedResumeReconnectMs = Number(requestedResumeReconnectRaw);
+	const resumeReconnectSeam = requestedResumeReconnectRaw !== null
+		&& Number.isFinite(requestedResumeReconnectMs)
+		&& requestedResumeReconnectMs >= 0;
+	const resumeReconnectMinHiddenMs = resumeReconnectSeam
+		? Math.min(requestedResumeReconnectMs, 3_600_000)
+		: RESUME_RECONNECT_MIN_HIDDEN_MS;
 	let e2eListReadyAt = 0;
 	let e2eListReleaseTimer = null;
 	const e2eModelDelayWaiters = new Map();
@@ -3380,6 +3437,12 @@ function apply(ctx) {
 	const doneCardsById = new Map();
 	/** 上一帧「已完成」分区已渲染的 id 集合（迁移检测的输入）。 */
 	let prevRenderedDoneIds = new Set();
+	/** 上一已提交帧的条目对象引用（active+recent 全量，1Hz 时钟局部刷新通道 T-189）：
+	 *  随钟叶子文本全部可由这些对象与 Date.now() 重算（字段已在富化循环注入条目）。
+	 *  生命周期：renderOk 提交分支随 lastSig 同点重建；渲染失败帧保留上一成功帧
+	 *  （与 lastSig 同语义，失败帧的半更新 DOM 由下一轮全量重试自愈）；窗格重挂载
+	 *  与卸载时清空——旧条目的卡片已随旧 pane/卸载移除，复用表查不到即自然跳过。 */
+	let lastCommittedEntries = [];
 	/** 历史区渐进呈现状态：候选由核心完整派生，DOM 与详情读取只覆盖当前前缀。 */
 	let recentVisibleCount = RECENT_PAGE_SIZE;
 	let recentTotal = 0;
@@ -3677,14 +3740,28 @@ function apply(ctx) {
 	}
 
 	// ---- 完成确认通道（R-01-002/AC-10～AC-12、R-01-010/AC-06，C-030） ----
-	// SSE 订阅宿主侧 ack 状态：连接即收全量快照（刷新/重连恢复），此后每次变更
-	// （任一客户端的确认、任一回合结束）推送新全量。无 EventSource 环境静默降级
-	// 为无完成提醒（宿主侧不可用时插件其余功能不受影响）。
+	// SSE 订阅宿主侧 ack 状态：连接即收全量快照（刷新/重连恢复），此后每次变更推送
+	// 增量补丁（T-188：`patch` 事件逐 id upsert，仅本次变更会话）。无 EventSource 环境
+	// 静默降级为无完成提醒（宿主侧不可用时插件其余功能不受影响）。
 	// 移动 PWA 退后台时系统掐断连接，恢复时 EventSource 常以 CLOSED 终态落地不再
 	// 自动重连（或半开死连接看似 OPEN 却不再收到广播），本地 ack 状态随之永久停滞；
 	// 故回到前台时无条件重建连接——连接即收全量快照，各失效形态一并收敛
 	// （R-01-002/AC-12 缺陷回归：完成等待中的会话曾被误判入历史区直至整页重载）。
+	// 未注册监听的事件类型（含宿主未来新增类型）EventSource 天然忽略，向前兼容。
 	let acksSource = null;
+
+	/** ack 记录归一（R-01-002）：state 全量与 patch 增量共用同一形状校验——lastTurnEnd
+	 *  非法时刻的记录不入 Map（返回 null），字段缺失按 null 容纳。 */
+	function ackRecordFrom(record) {
+		const lastTurnEnd = Number(record?.lastTurnEnd);
+		if (!(Number.isFinite(lastTurnEnd) && lastTurnEnd > 0)) return null;
+		return {
+			lastTurnEnd,
+			lastTurnEndKind: typeof record?.lastTurnEndKind === "string" ? record.lastTurnEndKind : null,
+			lastTurnEndError: typeof record?.lastTurnEndError === "string" ? record.lastTurnEndError : null,
+			ackedAt: Number(record.ackedAt) || null,
+		};
+	}
 
 	/** SSE 全量快照应用：解析成功才整体替换本地状态并重绘；坏帧静默丢弃。 */
 	function applyAcksState(raw) {
@@ -3698,15 +3775,28 @@ function apply(ctx) {
 		if (state === null || typeof state !== "object") return;
 		completeAcksById.clear();
 		for (const [id, record] of Object.entries(state)) {
-			const lastTurnEnd = Number(record?.lastTurnEnd);
-			if (Number.isFinite(lastTurnEnd) && lastTurnEnd > 0) {
-				completeAcksById.set(String(id), {
-					lastTurnEnd,
-					lastTurnEndKind: typeof record?.lastTurnEndKind === "string" ? record.lastTurnEndKind : null,
-					lastTurnEndError: typeof record?.lastTurnEndError === "string" ? record.lastTurnEndError : null,
-					ackedAt: Number(record.ackedAt) || null,
-				});
-			}
+			const normalized = ackRecordFrom(record);
+			if (normalized !== null) completeAcksById.set(String(id), normalized);
+		}
+		queueSync();
+	}
+
+	/** SSE 增量补丁应用（T-188）：`{ upserts: { [id]: record } }` 逐 id 合并进本地状态，
+	 *  形状校验与 state 同口径（ackRecordFrom）；坏帧与缺 upserts 静默丢弃。 */
+	function applyAcksPatch(raw) {
+		if (disposed) return;
+		let patch = null;
+		try {
+			patch = JSON.parse(raw);
+		} catch {
+			patch = null;
+		}
+		if (patch === null || typeof patch !== "object") return;
+		const upserts = patch.upserts;
+		if (upserts === null || typeof upserts !== "object") return;
+		for (const [id, record] of Object.entries(upserts)) {
+			const normalized = ackRecordFrom(record);
+			if (normalized !== null) completeAcksById.set(String(id), normalized);
 		}
 		queueSync();
 	}
@@ -3721,6 +3811,7 @@ function apply(ctx) {
 		try {
 			const source = new window.EventSource(`${PANE_API_BASE}/acks/stream`);
 			source.addEventListener("state", (event) => applyAcksState(event.data ?? ""));
+			source.addEventListener("patch", (event) => applyAcksPatch(event.data ?? ""));
 			acksSource = source;
 		} catch {
 			acksSource = null;
@@ -3767,12 +3858,21 @@ function apply(ctx) {
 
 	// ---- 累计运行时长通道（R-01-020，C-074） ----
 	// SSE 订阅宿主侧回合统计：连接即收全量快照（刷新/重连恢复），此后每次变更（回合
-	// 边界、回填完成）推送新全量。无 EventSource 环境静默降级为不显示累计时长。
-	// 可见会话的懒回填经 GET /busy?ids= 触发（fire-and-forget），完成后经同一 SSE 广播；
-	// GET 响应按 id 只补缺（applyBusyBackfill），SSE 全量快照始终是权威通道。
+	// 边界、回填完成）推送增量补丁（T-188：`patch` 事件逐 id upsert，仅本次变更会话）。
+	// 无 EventSource 环境静默降级为不显示累计时长。
+	// 可见会话的懒回填经 GET /busy?ids= 触发（fire-and-forget），完成后经同一 SSE 增量
+	// 推送；GET 响应按 id 只补缺（applyBusyBackfill），SSE 通道始终是权威通道。
 	const busyById = new Map(); // sessionId -> { busyMs, openTurnStart }
 	const busyRequestedIds = new Set(); // 已触发过回填的会话 id（宿主侧单飞，本地防重复请求）
 	const busyRetryAtById = new Map(); // sessionId -> 回填失败后的最早重试时刻（30s 退避，不逼近轮询）
+	// busy 内容版本号（T-186）：busyById 原地 clear+set、Map 引用恒不变，waitingStarts
+	// 的帧间 memo 以本版本号记账——全部变更点（applyBusyState/applyBusyBackfill/
+	// applyBusyPatch/cleanup）递增。
+	let busyVersion = 0;
+	// 渲染帧名册级 memo 实例（T-186）：statusSnapshot 覆盖层按（基快照, statusSnapshot）
+	// 双引用短路不换壳；waitingStarts 按内容版本复用上帧 Map。
+	const statusOverlayMemo = createStatusOverlayMemo();
+	const waitingStartsMemo = createWaitingStartsMemo();
 	let busySource = null;
 	let busyFetchInflight = false;
 
@@ -3802,14 +3902,40 @@ function apply(ctx) {
 		for (const [id, record] of Object.entries(state)) {
 			busyById.set(String(id), busyRecordFrom(record));
 		}
+		busyVersion += 1;
+		queueSync();
+	}
+
+	/** SSE 增量补丁应用（T-188）：`{ upserts: { [id]: record } }` 逐 id 覆盖合并（upsert
+	 *  语义——宿主两表无删除路径，patch 只携带存在记录），busyRecordFrom 归一；内容变更
+	 *  后递增 busyVersion（T-186 记账契约：busyById 原地变更、帧间 memo 按版本记账，patch
+	 *  与 state/backfill 同为变更点）；坏帧与缺 upserts 静默丢弃。未知事件类型未注册监听，
+	 *  EventSource 天然忽略（向前兼容）。 */
+	function applyBusyPatch(input) {
+		if (disposed) return;
+		let patch = typeof input === "object" && input !== null ? input : null;
+		if (patch === null) {
+			try {
+				patch = JSON.parse(input);
+			} catch {
+				patch = null;
+			}
+		}
+		if (patch === null || typeof patch !== "object") return;
+		const upserts = patch.upserts;
+		if (upserts === null || typeof upserts !== "object") return;
+		for (const [id, record] of Object.entries(upserts)) {
+			busyById.set(String(id), busyRecordFrom(record));
+		}
+		busyVersion += 1;
 		queueSync();
 	}
 
 	/** 懒回填响应应用（R-01-020/AC-05）：只补 busyById 缺失的 id，不覆盖、不清除既有记录。
-	 *  安全依据：宿主每次变更（含回填完成）都经 SSE 全量广播且单流按序，SSE 数据恒不旧于
-	 *  同刻 GET 响应——回填响应可能先于宿主登记 turn/start 发出（卡片渲染早于登记）、迟到
-	 *  落地，按 id 只补缺即不会用陈旧点读回退新鲜状态；缺失 id 的补录在冷启动下与全量应用
-	 *  等价，刷新/重连路径无回归。 */
+	 *  安全依据：宿主每次变更（含回填完成）都经同一 SSE 单流按序推送（T-188 起 state 全量
+	 *  或 patch 增量），SSE 数据恒不旧于同刻 GET 响应——回填响应可能先于宿主登记 turn/start
+	 *  发出（卡片渲染早于登记）、迟到落地，按 id 只补缺即不会用陈旧点读回退新鲜状态；缺失
+	 *  id 的补录在冷启动下与全量应用等价，刷新/重连路径无回归。 */
 	function applyBusyBackfill(state) {
 		if (disposed || state === null || typeof state !== "object") return;
 		let changed = false;
@@ -3818,7 +3944,10 @@ function apply(ctx) {
 			busyById.set(String(id), busyRecordFrom(record));
 			changed = true;
 		}
-		if (changed) queueSync();
+		if (changed) {
+			busyVersion += 1;
+			queueSync();
+		}
 	}
 
 	/** 累计运行时长注入（R-01-020/AC-01、AC-03、AC-07）：已完成回合累计 + 开放回合实时
@@ -3872,6 +4001,7 @@ function apply(ctx) {
 		try {
 			const source = new window.EventSource(`${PANE_API_BASE}/busy/stream`);
 			source.addEventListener("state", (event) => applyBusyState(event.data ?? ""));
+			source.addEventListener("patch", (event) => applyBusyPatch(event.data ?? ""));
 			busySource = source;
 		} catch {
 			busySource = null;
@@ -3902,10 +4032,14 @@ function apply(ctx) {
 			syncThrottleTimer = null;
 		}
 		syncScheduled = false;
-		for (const detail of sessionDetailsById.values()) {
+		for (const [id, detail] of sessionDetailsById) {
 			if (detail.logDeriveTimer && detail.logDeriveFlush) {
 				clearTimeout(detail.logDeriveTimer);
 				detail.logDeriveFlush();
+			} else if (detail.logDerivePending) {
+				// 隐藏期延迟的流式派生（T-181 ③b）：回前台按最新日志窗口一次补齐。
+				detail.logDerivePending = false;
+				deriveSessionDetail(id, detail, detail.logDerivePendingCwd);
 			}
 		}
 		schedule(deliverSync);
@@ -3918,6 +4052,66 @@ function apply(ctx) {
 	};
 	document.addEventListener("visibilitychange", onSyncVisibilityResume);
 	window.addEventListener("pageshow", onSyncPageShow);
+
+	// ---- 回到前台壳层连接自愈（R-01-001/AC-03 回归修复，T-191） ----
+	// 卡片运行状态（row.running/pendingInteraction/jobs roster/委托后代）全部来自壳层
+	// gateway 推送式 store，不经插件自建 SSE——acks/busy 通道的回前台重建覆盖不到它。
+	// 移动 PWA 挂起后该连接常呈半开死形态（看似 OPEN 却不再有推送，也无 close/online
+	// 事件可观测），壳层连接层无心跳、无可见性处理，推送停滞至整页重载：卡片滞留挂起前
+	// 状态（会话已完成仍显示运行中）。故在 visible 边沿主动请求壳层重建连接：
+	// `connection.reconnect()` 中止当前 generation 并立即重连——onReconnectRequested
+	// 强制 RemoteStreamMuxClient 重建共享 WebSocket，generation 变化驱动壳层会话控制流
+	// restart() 重发全量快照、remote 事件流重开，sessions.list/sessionStatus 收敛。
+	// 仅 hidden→visible 边沿且隐藏时长达到阈值才触发（短切 tab 不重建）；bfcache
+	// pageshow(persisted) 视同长时缺席无条件触发。connection 为软依赖（不在 inject
+	// 清单，cordis 对未提供服务返回 undefined）：get 不到或 reconnect 不可用即通道
+	// 降级缺席，acks/busy SSE 重建与渲染管线补齐不受影响；reconnect 抛错同样不外溢。
+	let connHiddenAt = 0;
+	let connResumeAt = 0;
+	function resumeShellConnection(hiddenMs) {
+		if (disposed) return;
+		let connection = null;
+		try {
+			connection = ctx.get("connection") ?? null;
+		} catch {
+			connection = null; // 防御性兜底：服务读取异常等同缺席降级
+		}
+		if (typeof connection?.reconnect !== "function") return;
+		// 去重窗口只由「实际触达 reconnect」的消费推进：软依赖降级路径不占窗口。
+		const now = Date.now();
+		if (now - connResumeAt < RESUME_RECONNECT_DEDUPE_MS) return;
+		connResumeAt = now;
+		try {
+			connection.reconnect();
+			const label = hiddenMs === Number.POSITIVE_INFINITY
+				? "bfcache 还原"
+				: `隐藏 ${Math.round(Math.max(0, hiddenMs) / 1000)}s`;
+			console.info(`[dsh-activity-pane] 回前台重建壳层连接（${label}）`);
+		} catch {
+			// reconnect 抛错不阻断其余自愈通道（acks/busy SSE 重建、渲染管线补齐照常）。
+		}
+	}
+	const onConnectionVisibilityResume = () => {
+		if (disposed) return;
+		if (document.visibilityState === "hidden") {
+			connHiddenAt = Date.now();
+			return;
+		}
+		// visible 边沿只评估「观测到 hidden 边沿」的隐藏-恢复对：connHiddenAt 为 0 表示
+		// 本页未见 hidden 边沿（含 e2e 合成事件直发 visible），按 0 时长处理不触发。
+		if (connHiddenAt === 0) return;
+		const hiddenMs = Date.now() - connHiddenAt;
+		connHiddenAt = 0;
+		if (hiddenMs >= resumeReconnectMinHiddenMs) resumeShellConnection(hiddenMs);
+	};
+	const onConnectionPageShow = (event) => {
+		if (event?.persisted === true && !disposed) {
+			connHiddenAt = 0; // bfcache 还原视同长时缺席，无条件重建（去重窗口防双触发）
+			resumeShellConnection(Number.POSITIVE_INFINITY);
+		}
+	};
+	document.addEventListener("visibilitychange", onConnectionVisibilityResume);
+	window.addEventListener("pageshow", onConnectionPageShow);
 
 	function remoteValue(response) {
 		if (response?.ok === true) return response.value;
@@ -4204,8 +4398,16 @@ function apply(ctx) {
 	 *  不经日志提取（目录链订阅 + 一次性 load 承载，见 installServiceSubscriptions 注）。
 	 *  无请求头/无溯源时保持空白，不以部署默认或其它会话取值冒充（R-01-012/AC-18）。 */
 	function applyLogEvents(id, detail, events, { subagent, cwd = "", planSubagentModelRead = false }) {
+		// 增量派生（T-185）：折叠状态跨拍保留，纯追加只折新增条目；非纯追加
+		//（窗口替换/落定替换/seq 变化/cwd 变化）整表重建——宁全量勿增量。
+		const state = detail.foldState && detail.foldState.cwd === cwd ? detail.foldState : createHistoryFoldState(cwd);
+		foldHistoryAppend(state, events, cwd);
+		detail.foldState = state;
 		detail.history = events;
-		detail.timeline = foldedHistoryTimeline(events, 4, cwd);
+		detail.timeline = foldedTimelineFromFoldState(state, 4);
+		// flush 侧 cwd 记账（T-181 ②）：render 侧 memo 复用 detail.timeline 的前提——
+		// 同一 history、同一 cwd、非 settle 变体三者同时对上才可复用（见 render memo）。
+		detail.flushTimelineCwd = cwd;
 		detail.previews = messagePreviews({ history: events });
 		if (subagent) {
 			if (planSubagentModelRead) {
@@ -4336,6 +4538,25 @@ function apply(ctx) {
 
 	// 绑定会话并水合事件源（dsh 0.2.0 retain 生命周期，T-170）：retain 的 ready
 	// 承载共享初始历史打开（旧显式会话打开调用随 open 移出会话面而删除），
+	/** 日志窗口详情派生单点（T-181 ③b）：flush 定时器与回前台补派生共用同一入口。
+	 *  子代理/cwd 在消化时刻现取（timer 在途期间行属性可能突变，建窗入参不代表消化
+	 *  时刻）；cwd 在快照不可得时回退调用方建窗入参（subagent 现取即权威，无回退）。 */
+	function deriveSessionDetail(id, detail, fallbackCwd) {
+		const listSnap = getSnapshot(sessions, "list");
+		const entries = Array.isArray(detail.log?.entries) ? detail.log.entries : [];
+		applyLogEvents(id, detail, entries, {
+			subagent: isSubagentRow(listSnap?.byId?.[id], listSnap?.byId ?? {}),
+			cwd: listSnap?.byId?.[id]?.cwd ?? fallbackCwd,
+		});
+	}
+
+	/** 隐藏期顺延置位单点（T-181 ③b）：captureSessionLog 直通路径与在途 flush 定时器
+	 *  路径共用同一记账；cwd 记建窗入参，作补齐时快照不可得的回退。 */
+	function deferDetailDerive(detail, fallbackCwd) {
+		detail.logDerivePending = true;
+		detail.logDerivePendingCwd = fallbackCwd;
+	}
+
 	// binding.eventSource 打开即收完整日志窗口 + 实时尾（原生 Conversation 同源）。
 	// 日志窗口快照引用变化即重派生详情（时间线/预览/模型），窗口由宿主按消息对齐分页。
 	function captureSessionLog(id, { cwd } = {}) {
@@ -4379,6 +4600,14 @@ function apply(ctx) {
 		const log = eventSource?.getSnapshot?.() ?? null;
 		if (log === detail.log) return;
 		detail.log = log;
+		// 隐藏页延迟派生（T-181 ③b）：渲染管线经 rAF 挂起，隐藏期渲染本就不消费派生
+		// 结果——不建派生窗，折叠留到回前台 resumeRenderPipeline 按最新日志窗口一次
+		// 补齐，隐藏期零折叠唤醒。在途定时器由 flushDerive 内同判收口。
+		if (pageHidden()) {
+			deferDetailDerive(detail, cwd);
+			queueSync();
+			return;
+		}
 		// 流式派生合并（T-127）：事件到达只更新引用并标脏，applyLogEvents 的 O(日志窗口)
 		// 全量折叠/预览/模型提取合并进 SYNC_MIN_INTERVAL_MS 窗口执行——事件率与派生成本
 		// 解耦，消化时读到的即最新窗口。subagent/cwd 在回调内经 list 快照现取（timer 在途
@@ -4391,12 +4620,16 @@ function apply(ctx) {
 				detail.logDeriveTimer = null;
 				detail.logDeriveFlush = null;
 				if (disposed) return;
-				const listSnap = getSnapshot(sessions, "list");
-				const entries = Array.isArray(detail.log?.entries) ? detail.log.entries : [];
-				applyLogEvents(id, detail, entries, {
-					subagent: isSubagentRow(listSnap?.byId?.[id], listSnap?.byId ?? {}),
-					cwd: listSnap?.byId?.[id]?.cwd ?? cwd,
-				});
+				// 建窗后页面转入隐藏：折叠顺延到回前台（T-181 ③b），不吞事件——
+				// detail.log 已随事件更新，补齐读到的即最新窗口。
+				if (pageHidden()) {
+					deferDetailDerive(detail, cwd);
+					return;
+				}
+				// 在途定时器可见交付即消费挂起记账（T-181 审核发现 1）：隐藏期直通路径
+				// 置位的 pending 已由本次派生一并覆盖，不清除会让下轮回前台重复补派生。
+				detail.logDerivePending = false;
+				deriveSessionDetail(id, detail, cwd);
 				queueSync();
 			};
 			detail.logDeriveFlush = flushDerive;
@@ -4479,10 +4712,24 @@ function apply(ctx) {
 		try {
 			// dsh 0.2.0（T-170）：后台任务 roster 经 jobs 服务的 state 快照推送
 			// （rows: Record<sessionId, JobView[]>），订阅驱动在跑任务卡重算（R-01-023）。
-			jobsUnsubscribe = jobs?.state?.subscribe?.(queueSync) ?? null;
+			// 脏检查（T-181 ①）：窗格对 jobs 的全部消费经 liveJobsOf 派生（提升活动区、
+			// 数量徽标、任务子卡）——签名不变的推送（观察态 churn、无关字段更新）不点亮
+			// 渲染轮；签名覆盖全会话 live 行，提升/徽标语义不随订阅实现收窄。
+			jobsUnsubscribe = jobs?.state?.subscribe?.(() => {
+				if (disposed) return;
+				const signature = jobsPaneSignature(jobsRowsOf());
+				if (signature === lastJobsSignature) return;
+				lastJobsSignature = signature;
+				queueSync();
+			}) ?? null;
+			// 代际更替基线重置：以当帧快照为基线，其后仅真正变化点亮渲染轮。
+			lastJobsSignature = jobsPaneSignature(jobsRowsOf());
 		} catch {
 			jobsUnsubscribe = null;
 		}
+		// 订阅差集基线重置不依赖订阅成功（T-183 复审）：subscribe 抛错时基线也须
+		// 复位，否则旧引用早退会跳过下一轮的差集重建。
+		lastJobsWatchSnapshot = null;
 
 		queueSync();
 	}
@@ -5712,10 +5959,50 @@ function apply(ctx) {
 		}
 	}
 
-	/** 进度行写入（运行卡与子代理卡共用，R-01-009/AC-06、AC-14）：百分比与填充宽度，未变化跳过 DOM 写。 */
+	/** 标题行累计运行时长写入（R-01-020/AC-01、AC-06）：有数据才显示，无数据（含
+	 *  子代理卡）隐藏节点，不以 0 冒充。事件帧（renderCardInto）与 1Hz 时钟帧
+	 *  （tickEntryClock，T-189）共用同一守卫式写入点。 */
+	function setTotalTimeText(el, entry) {
+		const totalTime = el.querySelector(".dap-total-time");
+		if (totalTime === null) return;
+		const totalText = Number.isFinite(entry.totalBusyMs) && entry.totalBusyMs >= 0 ? fmtElapsedMs(entry.totalBusyMs) : "";
+		if (totalTime.textContent !== totalText) totalTime.textContent = totalText;
+		const totalHidden = totalText === "";
+		if (totalTime.hidden !== totalHidden) totalTime.hidden = totalHidden;
+	}
+
+	/** job 子卡时长写入（R-01-023/AC-05）：任务起点有效时按起点重算随钟时长，无效
+	 *  时清空（不残留上一任务的时长）。事件帧（renderJobCardInto）与 1Hz 时钟帧
+	 *  （tickEntryClock，T-189）共用同一守卫式写入点；now 参数化供时钟帧统一时钟源。 */
+	function setJobElapsedText(el, entry, now = Date.now()) {
+		const elapsed = el.querySelector(".dap-job-elapsed");
+		if (elapsed === null) return;
+		const elapsedText =
+			Number.isFinite(entry.jobStartedAt) && entry.jobStartedAt > 0
+				? fmtElapsedMs(Math.max(0, now - entry.jobStartedAt))
+				: "";
+		if (elapsed.textContent !== elapsedText) elapsed.textContent = elapsedText;
+	}
+
+	/** jobs-only 呈现判定（R-01-023/AC-01、AC-11）：liveJobs 非空且自身回合不在跑——
+	 *  呈现冻结（进度行隐藏、数量注闪烁、时间线圆点停闪）。事件帧（renderCardInto）
+	 *  与 1Hz 时钟帧（tickEntryClock）共用同一谓词，取反语义（selfRunning !== true）
+	 *  单点承载，防止两处漂移。core 的 runningClockWanted 有同语义判定但形状与
+	 *  锚定测试不同，不跨层合并。 */
+	function isJobsOnlyEntry(entry) {
+		return Array.isArray(entry.liveJobs) && entry.liveJobs.length > 0 && entry.selfRunning !== true;
+	}
+
+	/** 进度行写入（运行卡与子代理卡共用，R-01-009/AC-06、AC-14）：百分比与填充宽度，
+	 *  未变化跳过 DOM 写。百分比同样写前比对——1Hz 时钟帧（T-189）复用本函数补写，
+	 *  同值写入会替换文本节点并触发无谓的 characterData 变更（background-jobs 静默
+	 *  观测窗把文本变更计为逐秒重绘）。 */
 	function renderProgressRow(el, progress) {
 		const pct = el.querySelector(".dap-pct");
-		if (pct !== null) pct.textContent = `${Math.round(progress ?? 0)}%`;
+		if (pct !== null) {
+			const pctText = `${Math.round(progress ?? 0)}%`;
+			if (pct.textContent !== pctText) pct.textContent = pctText;
+		}
 		const fill = el.querySelector(".dap-fill");
 		if (fill !== null) {
 			const width = `${Math.min(100, Math.max(0, progress ?? 0))}%`;
@@ -5842,14 +6129,7 @@ function apply(ctx) {
 				}
 			}
 		}
-		const elapsed = el.querySelector(".dap-job-elapsed");
-		if (elapsed !== null) {
-			const elapsedText =
-				Number.isFinite(entry.jobStartedAt) && entry.jobStartedAt > 0
-					? fmtElapsedMs(Math.max(0, Date.now() - entry.jobStartedAt))
-					: "";
-			if (elapsed.textContent !== elapsedText) elapsed.textContent = elapsedText;
-		}
+		setJobElapsedText(el, entry);
 	}
 
 	function renderCardInto(el, entry, colorByWorkspace) {
@@ -5918,13 +6198,7 @@ function apply(ctx) {
 			title.textContent = entry.title;
 		// 标题行最右侧的累计运行时长（R-01-020/AC-01、AC-06）：有数据才显示，
 		// 无数据（含子代理卡）隐藏节点，不以 0 冒充。
-		const totalTime = el.querySelector(".dap-total-time");
-		if (totalTime !== null) {
-			const totalText = Number.isFinite(entry.totalBusyMs) && entry.totalBusyMs >= 0 ? fmtElapsedMs(entry.totalBusyMs) : "";
-			if (totalTime.textContent !== totalText) totalTime.textContent = totalText;
-			const totalHidden = totalText === "";
-			if (totalTime.hidden !== totalHidden) totalTime.hidden = totalHidden;
-		}
+		setTotalTimeText(el, entry);
 
 		const capsule = el.querySelector(".dap-capsule");
 		// 陈旧骨架就地迁移（C-043 热装兼容）：旧版「正文行 + 行尾类型徽标」骨架升级为
@@ -5983,7 +6257,7 @@ function apply(ctx) {
 		if (entry.kind === "running") {
 			// 仅在跑后台任务（R-01-023/AC-01）：呈现冻结——隐藏进度行（进度/条纹为回合运行
 			// 语义，不冒充回合执行），时间线保留最后已知状态；任务本体以 job 子卡呈现。
-			const jobsOnly = Array.isArray(entry.liveJobs) && entry.liveJobs.length > 0 && entry.selfRunning !== true;
+			const jobsOnly = isJobsOnlyEntry(entry);
 			// jobs-only 门控属性上移卡根（R-01-023/AC-11）：数量注闪烁与时间线圆点/标题点
 			// 停闪共用同一卡根状态，按变化写入避免每帧 DOM 属性写。
 			const jobsOnlyAttr = String(jobsOnly);
@@ -6196,22 +6470,119 @@ function apply(ctx) {
 			} catch {}
 			livenessById.delete(id);
 		}
-		// 运行卡时钟：有运行呈现卡（含委托周期母会话）才启动，无则停。
-		if (clockWanted && clockTimer === null) {
-			clockTimer = setInterval(() => queueSync(), CLOCK_MS);
-		} else if (!clockWanted && clockTimer !== null) {
+		// 运行卡时钟：有运行呈现卡（含委托周期母会话）且页面可见才启动，无则停。
+		// 隐藏页停摆（T-181 ③a）：时长显示不可见，逐秒唤醒无观察者；回前台经
+		// visibilitychange → resumeRenderPipeline 补一轮渲染并按需重启。
+		// T-189：1s 时钟回调改走局部刷新通道（tickClockFrames）——随钟变化的只有
+		// 叶子文本/宽度，绕过全量派生与签名；60s 时钟（syncRecentTimeClock）保持
+		// queueSync 全量管线，承载分钟级字段（等待年龄、最近时间）。
+		const clockEffective = clockWanted && !pageHidden();
+		if (clockEffective && clockTimer === null) {
+			clockTimer = setInterval(() => tickClockFrames(), CLOCK_MS);
+		} else if (!clockEffective && clockTimer !== null) {
 			clearInterval(clockTimer);
 			clockTimer = null;
 		}
 	}
 
-	/** 历史卡相对时间与等待卡状态年龄只需分钟级刷新；两者皆无时停止定时器，避免空窗格常驻唤醒。 */
+	/** 历史卡相对时间与等待卡状态年龄只需分钟级刷新；两者皆无或页面隐藏时停止定时器，
+	 *  避免空窗格与隐藏页常驻唤醒（T-181 ③a）；回前台经渲染轮按需重启。 */
 	function syncRecentTimeClock(wanted) {
-		if (wanted && recentTimeTimer === null) {
+		const effective = wanted && !pageHidden();
+		if (effective && recentTimeTimer === null) {
 			recentTimeTimer = setInterval(() => queueSync(), RECENT_TIME_REFRESH_MS);
-		} else if (!wanted && recentTimeTimer !== null) {
+		} else if (!effective && recentTimeTimer !== null) {
 			clearInterval(recentTimeTimer);
 			recentTimeTimer = null;
+		}
+	}
+
+	/** 1Hz 时钟局部刷新通道（T-189）：时钟帧绕过全量派生与签名，对上一已提交帧
+	 *  （lastCommittedEntries）的条目直接补写随 `Date.now()` 推进的叶子文本/样式。
+	 *
+	 *  随钟字段清单（勘定依据，可见面变更时同步复核）：
+	 *   - 标题行累计运行时长 `.dap-total-time` ← entry.totalBusyMs = totalBusyDisplayMs(...)
+	 *     （applyTotalBusy 同一封装，R-01-020/AC-01；非 subagent 条目三档同码显示）。
+	 *     blocked 等待期公式自冻结（openTurnStart/openWaitStart 增量抵消，core JSDoc），
+	 *     冻结期写前比对零写入；openWaitStart 未配对的推送在途瞬态随秒增长，与全量
+	 *     管线同行为，故 awaiting/recent 也纳入重算。
+	 *   - 统计行时长 `.dap-token-time` ← fmtElapsedMs(entry.elapsedMs)（R-01-009/AC-05）：
+	 *     running/subagent 运行态 elapsedMs = now − 锚点起点（progressAnchorById 帧间
+	 *     记账在上一事件帧已就绪，重算为纯函数调用）；冻结态（锚点空）不补写，
+	 *     running 保持空串、暂停子代理保持冻结的最近回合耗时。
+	 *   - 进度行 `.dap-pct` 文本与 `.dap-fill` 宽度 ← progressOf(...)（纯时间驱动
+	 *     y = t/(t+k)，R-01-009/AC-06）；`.dap-fill` width 过渡（0.45s，client.mjs
+	 *     进度条样式）连续性不受影响——写入频率与值序列和全量管线逐字节同源。
+	 *   - job 子卡时长 `.dap-job-elapsed` ← setJobElapsedText 共享写入点
+	 *     （R-01-023/AC-05，事件帧 renderJobCardInto 同函数同守卫；秒桶 jobsAgeSec
+	 *     只进渲染签名驱动事件帧重绘，本通道直接由起点重算文本）。
+	 *  分钟级字段不进本通道：awaiting `.dap-await-age`（fmtRelativeAge 分钟分级）与
+	 *  recent `.dap-note`（fmtRecentTime 分钟桶缓存）由 60s 时钟的全量管线承载。
+	 *  非随钟项勘定排除：统计行 token/速率列（列表投影驱动）、jobs 数量注
+	 *  （jobsChipState 无时钟分量）、时间线（history 派生，无行级耗时元素）、
+	 *  aria-label 与 data-* 属性、加载指示（数据在途标志）。
+	 *
+	 *  正确性兜底（红线）：时钟帧不写 lastSig——签名仍以上一轮全量渲染的提交值为准，
+	 *  而任何数据变化路径（SSE 快照/补丁、会话订阅推送、ack、busy 回填、目录 store、
+	 *  resize、可见性恢复）必经 queueSync → 全量 render 重算签名与 DOM，时钟帧跳过的
+	 *  派生不会吞掉真实变化；事件帧与时钟帧交错时，事件帧全量校正覆盖全部叶子。
+	 *
+	 *  边界：条目对应卡片已被 pruneCards 摘除（复用表查不到）即跳过——补写永不创建/
+	 *  移动/删除节点、不触碰派生与 DOM 结构；只 querySelector 与读内联样式，不读布局；
+	 *  逐条目异常隔离（单卡补写抛错不冻结其余卡片，下一事件帧全量校正自愈）。渲染
+	 *  失败帧（renderOk=false）的两处临时偏差、均在下一轮同步重试全量校正自愈：
+	 *  锚点记账先行推进时时钟帧文本可能短暂超前（时长/进度单调趋真）；同轮渲染
+	 *  成功的卡片已写入本帧最新 token/速率列，而 lastCommittedEntries 仍是上一成功
+	 *  帧的旧投影值，时钟帧 renderTokenStats 的写前比对会按旧值临时覆盖 token/速率
+	 *  列（时长列不受影响，仍单调趋真）。页面隐藏自查与 clockEffective 门控双保险
+	 *  （回调触发瞬间可能刚转隐藏，无 rAF 挡板的同步写入须自门控，T-181 ③a 语义）。 */
+	function tickClockFrames() {
+		if (disposed || pageHidden()) return;
+		const now = Date.now();
+		for (const entry of lastCommittedEntries) {
+			try {
+				tickEntryClock(entry, now);
+			} catch {
+				// 单卡补写异常静默隔离：呈现停摆在下一事件帧全量校正自愈（R-01-013/AC-02）。
+			}
+		}
+	}
+
+	/** 单条目随钟补写：按 kind 重算随钟字段并经共享写入点守卫式补写叶子（写前比对，
+	 *  renderProgressRow/renderTokenStats/setTotalTimeText/setJobElapsedText 与事件帧
+	 *  同函数同守卫）；重算值写回条目对象保持字段与 DOM 同相——条目对象是上一提交帧
+	 *  私有状态，签名在事件帧用全新派生对象计算，写回不参与签名比较。 */
+	function tickEntryClock(entry, now) {
+		// 标题行累计运行时长：非 subagent 条目统一重算（awaiting/recent 的冻结期恒等
+		// 零写入，开放回合在飞或推送在途瞬态随秒推进，与全量管线同行为）。
+		if (entry.kind !== "subagent") {
+			applyTotalBusy(entry, now);
+			const rec = (entry.kind === "recent" ? recentCardsById : cardsById).get(entry.id);
+			if (rec !== undefined) setTotalTimeText(rec.el, entry);
+		}
+		if (entry.kind === "running" || entry.kind === "subagent") {
+			const anchor = progressAnchorById.get(entry.id);
+			// 锚点空 = 呈现冻结态（jobs-only 母卡 / 暂停等待子代理）：与事件帧富化分支
+			// 同判定口径，本帧不补写（进度行/统计行保持事件帧形态）。
+			if (!Number.isFinite(anchor?.anchor)) return;
+			const elapsedMs = Math.max(0, now - anchor.anchor);
+			entry.elapsedMs = elapsedMs;
+			entry.progress = progressOf({ elapsedMs, halfLifeSec: progressHalfLifeSec({ rateTokS: entry.rateTokS }) });
+			// 进度行与统计行仅完整档写入（档位资源纪律 R-01-025/AC-05，与事件帧写入门
+			// 控一致）；job 条目只在完整档存在（登记源已过滤），无档位分支。
+			if (densityLevel !== "full") return;
+			const rec = cardsById.get(entry.id);
+			if (rec === undefined) return;
+			renderTokenStats(rec.el, entry);
+			// jobs-only 母卡进度行隐藏（呈现冻结，R-01-023/AC-01）：共享谓词判定，不读
+			// DOM 属性。
+			if (!isJobsOnlyEntry(entry)) renderProgressRow(rec.el, entry.progress);
+			return;
+		}
+		if (entry.kind === "job") {
+			const rec = cardsById.get(entry.id);
+			if (rec === undefined) return;
+			setJobElapsedText(rec.el, entry, now);
 		}
 	}
 
@@ -6221,6 +6592,11 @@ function apply(ctx) {
 	 *  重入只处理差集。服务缺失时整轮跳过。 */
 	function syncJobsWatches(listSnapshot) {
 		if (typeof jobs?.watchRows !== "function") return;
+		// 快照引用短路（T-183）：订阅差集只依赖列表快照的 ids 集合——同一快照引用
+		// 内 ids 恒定（宿主缓存保证两次推送间引用稳定），重复重建 4700 项 String
+		// 集合纯属逐帧浪费。快照引用变化（任何列表推送）即照常重算。
+		if (listSnapshot === lastJobsWatchSnapshot) return;
+		lastJobsWatchSnapshot = listSnapshot;
 		const ids = Array.isArray(listSnapshot?.ids) ? listSnapshot.ids : [];
 		const wanted = new Set(ids.map((id) => String(id)));
 		for (const [key, stop] of [...jobWatchById]) {
@@ -6749,6 +7125,10 @@ function apply(ctx) {
 	function deriveActiveModel() {
 		if (e2eListReadyAt === 0 && e2eListDelayMs > 0) e2eListReadyAt = Date.now() + e2eListDelayMs;
 		let snapshot = getSnapshot(sessions, "list");
+		// 原始快照引用单点（T-183）：覆盖层与 e2e pending 覆写都会更换 snapshot 对象，
+		// currentId 与 jobs 订阅差集只依赖原始快照（覆盖不改 retainedBy/ids），此处
+		// 留存原始引用供单点计算与引用缓存命中。
+		const rawListSnapshot = snapshot;
 		if (e2eListReadyAt > Date.now() && snapshot?.phase !== "error") {
 			snapshot = { phase: "pending" };
 			if (e2eListReleaseTimer === null) {
@@ -6760,20 +7140,12 @@ function apply(ctx) {
 		}
 		const listState = listLoadState(snapshot);
 		// dsh 0.2.0（T-170）：统一会话状态面 sessionStatus（Map<sessionId,
-		// {running, pendingInteraction, completionUnread}>）取代 pendingInteractions：
-		// 从状态快照把 pendingInteraction.kind 回填到行副本上，等待卡分类
-		// （awaiting/blocked/提问中）保持既有单一口径（R-01-002/AC-03）。
+		// {running, pendingInteraction, completionUnread}>）——把 pendingInteraction.kind
+		// 回填到行副本上、等待卡分类（awaiting/blocked/提问中）保持既有单一口径
+		// （R-01-002/AC-03）；覆盖层对象按（基快照, statusSnapshot）双引用短路 memo，
+		// 引用未变帧复用同一对象不换壳（构建与键选型依据见 core 的 createStatusOverlayMemo）。
 		const statusSnapshot = uiSession?.sessionStatus?.getSnapshot?.() ?? null;
-		if (statusSnapshot instanceof Map && statusSnapshot.size > 0 && snapshot?.byId) {
-			const byId = { ...snapshot.byId };
-			for (const [id, status] of statusSnapshot) {
-				const row = byId[id];
-				const kind = status?.pendingInteraction?.kind;
-				if (!isRecord(row) || typeof kind !== "string") continue;
-				byId[id] = { ...row, pendingInteraction: kind };
-			}
-			snapshot = { ...snapshot, byId };
-		}
+		snapshot = statusOverlayMemo(snapshot, statusSnapshot);
 		// 只消费上一轮追加请求；列表短暂 pending 时保留已展开页，ready 后继续从同一前缀呈现。
 		recentAppendQueued = false;
 		const workspaceSnapshot = getSnapshot(workspaces, "list");
@@ -6787,18 +7159,20 @@ function apply(ctx) {
 		for (const [id, state] of progressAnchorById) {
 			if (delegationActive(state, now)) delegatingIds.add(id);
 		}
-		// 排序键注入（契约见 buildEntries JSDoc）：openWaitStart 已在 busy SSE 快照归一为毫秒数或 null。
-		const waitingStarts = new Map();
-		for (const [id, record] of busyById) {
-			if (typeof record?.openWaitStart === "number") waitingStarts.set(String(id), record.openWaitStart);
-		}
+		// 排序键注入（契约见 buildEntries JSDoc）：openWaitStart 已在 busy SSE 快照归一为毫秒数或 null；
+		// 派生 Map 按 busy 内容版本备忘（busyById 原地变更、引用恒不变——见 createWaitingStartsMemo）。
+		const waitingStarts = waitingStartsMemo(busyById, busyVersion);
 		// 在跑后台任务（R-01-023，T-170）：dsh 0.2.0 起 jobsBySession 自列表快照移除，
 		// 改由 jobs 服务的 state.rows（Record<sessionId, JobView[]>）注入
 		// buildEntries/buildRecent——liveJobs 非空的主会话保留活动区、归运行组并抑制
 		// 完成/错误提醒；roster 订阅经 syncJobsWatches 对列表全会话建立。
-		syncJobsWatches(snapshot);
+		// currentId 单点（T-183/T-186）：覆盖层不改 retainedBy，覆盖前后 currentId 同值——
+		// 对原始快照算一次，经 options.currentId 注入 buildEntries/buildRecent（两函数
+		// 内部的 currentIdOf O(名册) 重扫/帧随位置参数收敛一并消除；TODO 既有登记同窗完成）。
+		const currentId = currentIdOf(rawListSnapshot);
+		syncJobsWatches(rawListSnapshot);
 		const jobsBySession = jobs?.state?.getSnapshot?.()?.rows ?? null;
-		const builtActive = buildEntries(snapshot, workspaceItems, sessionDetailsById, completeAcksById, delegatingIds, archivedSessionIds, waitingStarts, jobsBySession);
+		const builtActive = buildEntries({ snapshot, workspaceItems, detailsById: sessionDetailsById, completions: completeAcksById, delegatingIds, archivedIds: archivedSessionIds, waitingStarts, jobsBySession, currentId });
 		// 任务子卡档位门控（R-01-023/AC-10、R-01-025/AC-08，T-174）：中间/紧凑档不呈现
 		// 后台任务子卡——剔除 job 子条目后其随钟时长不再注入渲染签名；任务视图订阅
 		// （syncJobsWatches）与母会话 liveJobs（数量注、活动区保留、提醒抑制）不受影响。
@@ -6854,7 +7228,17 @@ function apply(ctx) {
 				detail.memoLogTimelineOf = historyRef;
 				detail.memoLogTimelineIdle = entryIdle;
 				detail.memoLogTimelineCwd = entryCwd;
-				detail.memoLogTimeline = foldedHistoryTimeline(historyRef, 4, entryCwd, entryIdle);
+				// flush 侧复用（T-181 ②）：applyLogEvents 已对同一 history 算过非 settle
+				// 变体（detail.timeline 与 detail.history 同点落地、flushTimelineCwd 同点
+				// 记账）——idle=false 且 cwd 未漂移时直接复用，省去 render 侧第二遍全量
+				// 折叠；阻塞等待卡的 settle 变体与 cwd 漂移仍走重算。
+				// 增量状态（T-185）：settle 变体优先消费增量条目（cwd 同口径时），状态
+				// 缺席或 cwd 漂移回落全量折叠（foldedHistoryTimeline）。
+				detail.memoLogTimeline = entryIdle === false && detail.flushTimelineCwd === entryCwd && Array.isArray(detail.timeline)
+					? detail.timeline
+					: detail.foldState && detail.foldState.cwd === entryCwd
+						? foldedTimelineFromFoldState(detail.foldState, 4, entryIdle)
+						: foldedHistoryTimeline(historyRef, 4, entryCwd, entryIdle);
 			}
 			if (detail && detailSnapshot) {
 				// 按快照引用 memo：引用不变（时钟 tick、无关推送）时命中缓存，
@@ -6989,9 +7373,9 @@ function apply(ctx) {
 			}
 			if (detail.memoTurnEnd != null) turnEnds[id] = detail.memoTurnEnd;
 		}
-		const recentCandidates = buildRecent(snapshot, workspaceItems, now, sessionDetailsById, archivedSessionIds, completeAcksById, delegatingIds, turnEnds, jobsBySession);
-		recentTotal = recentCandidates.length;
-		const recent = recentCandidates.slice(0, recentVisibleCount);
+		const recentBuilt = buildRecent({ snapshot, workspaceItems, now, detailsById: sessionDetailsById, archivedIds: archivedSessionIds, completions: completeAcksById, delegatingIds, turnEnds, jobsBySession, currentId, limit: recentVisibleCount });
+		recentTotal = recentBuilt.total;
+		const recent = recentBuilt;
 		recentHasMore = recent.length < recentTotal;
 		// 最近卡统计复用运行卡的列表投影口径；耗时从已读 history 取最近完整回合的运行
 		// 过程时长（busy 口径，与标题行总耗时一致，R-01-013/AC-12），缺边界时仅为当前
@@ -7053,7 +7437,6 @@ function apply(ctx) {
 			if (chatLatestAssistantSettled(detailSnapshot)) subagentModelReadIds.add(entry.id);
 		}
 		const detailIds = [...active, ...recent].map((entry) => entry.id);
-		const currentId = currentIdOf(snapshot);
 		detailIds.sort((a, b) => Number(String(b) === String(currentId)) - Number(String(a) === String(currentId)));
 		// 档位资源纪律（R-01-025/AC-01）：渲染期持续执法——进入紧凑档即拆主会话窗口；
 		// 拆窗时被豁免的当前会话在切走后的下一轮渲染照常释放。幂等：主会话拆窗后
@@ -7157,6 +7540,7 @@ function apply(ctx) {
 			recentAppendQueued = false;
 			autoScrolledCurrentId = null;
 			autoScrolledCurrentCard = null;
+			lastCommittedEntries = [];
 			// 旧窗格已脱离文档：其在飞平移的 transitionend 不再触发，逐元素取消避免残留。
 			for (const el of [...shiftCleanups.keys()]) cancelShift(el);
 		}
@@ -7481,9 +7865,12 @@ function apply(ctx) {
 
 		// 渲染签名在整轮 DOM 写入全部成功后提交：任何一步失败都保留下一轮
 		// 同步重试的机会，避免故障被签名吞掉后卡片永久滞留（R-01-013/AC-02）。
+		// lastCommittedEntries 同点登记（T-189）：时钟帧补写的条目快照与 lastSig
+		// 同生命周期——失败帧保留上一成功帧，时钟帧据此续写上一成功帧的叶子。
 		if (renderOk) {
 			lastSig = sig;
 			lastOptionSig = optionSig;
+			lastCommittedEntries = visibleEntries;
 			pulseSignature = nextPulseSignature;
 			prevRenderedActiveIds = new Set(activeRest.map((entry) => String(entry.id)));
 			prevRenderedDoneIds = new Set(done.map((entry) => String(entry.id)));
@@ -7801,13 +8188,17 @@ function apply(ctx) {
 		// src/quick-switch.mjs。
 		quickSwitch?.dispose();
 		quickSwitch = null;
+		document.removeEventListener("visibilitychange", onConnectionVisibilityResume);
+		window.removeEventListener("pageshow", onConnectionPageShow);
 		completeAcksById.clear();
 		busyById.clear();
+		busyVersion += 1;
 		busyRequestedIds.clear();
 		busyRetryAtById.clear();
 		if (clockTimer !== null) clearInterval(clockTimer);
 		if (recentTimeTimer !== null) clearInterval(recentTimeTimer);
 		if (syncThrottleTimer !== null) clearTimeout(syncThrottleTimer);
+		lastCommittedEntries = [];
 		// 流式派生合并窗口：逐 detail 清理在途 timer（T-127）。
 		for (const detail of sessionDetailsById.values()) {
 			if (detail.logDeriveTimer) clearTimeout(detail.logDeriveTimer);

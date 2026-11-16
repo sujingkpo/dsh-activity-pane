@@ -1007,62 +1007,112 @@ export async function pagedHistoryEvents({ fetchPage, maxPages = Infinity, requi
  *  tool/call 以 durable 事件落定后经既有 call/result 配对路径呈现。
  *  tool/result 落定同 callId 的 call 项（原位替换，name/arguments/callView 由 call 事件补齐）：
  *  history 是冻结过去，call 事件单独留存会成为永久 running 幽灵行（R-01-016/AC-01）。 */
-export function conversationTimelineFromHistory(history, limit = 4, cwd = "") {
-	const items = [];
-	const inflightCalls = new Map(); // callId → { index, data, callView }：等待结果落定的 tool/call 事件
-	const liveAttempts = new Map(); // attemptId → { index, text, reasoning }：流式期间累积的 live 行
-	for (const entry of Array.isArray(history) ? history : []) {
-		const event = eventOf(entry);
-		const data = isRecord(event?.data) ? event.data : {};
-		if (event?.type === "assistant/live-chunk") {
-			const attemptId = typeof data.attemptId === "string" ? data.attemptId : "";
-			const text = typeof data.chunk?.text === "string" ? data.chunk.text : "";
-			if (attemptId === "" || text === "" || !isRecord(data.chunk)) continue;
-			const attempt = liveAttempts.get(attemptId) ?? (() => {
-				const created = { index: items.length, text: "", reasoning: "" };
-				liveAttempts.set(attemptId, created);
-				items.push({ id: `live:${attemptId}`, kind: "assistant", icon: "assistant", text: "", detail: null, status: "running", live: true });
-				return created;
-			})();
-			if (data.chunk.type === "reasoning-delta") attempt.reasoning += text;
-			else if (data.chunk.type === "text-delta") attempt.text += text;
-			else continue;
-			items[attempt.index] = {
-				...items[attempt.index],
-				text: attempt.text,
-				detail: attempt.reasoning || null,
-				// 镜像原生 ReasoningRow：流式思考显示尾部最新行，避免与已定案首行摘要漂移。
-				summary: attempt.reasoning ? latestLineOf(attempt.reasoning) : attempt.text,
-				status: "running",
-				live: true,
-			};
-			continue;
-		}
-		if (event?.type === "tool/result") {
-			const callId = toolResultCallId(data);
-			const pending = callId !== undefined ? inflightCalls.get(callId) : undefined;
-			if (pending !== undefined) {
-				inflightCalls.delete(callId);
-				items[pending.index] = timelineToolItem(
-					historyToolResultRoot(data, entry?.view?.for === "result" ? entry.view.view : null, {
-						call: { name: typeof pending.data.name === "string" ? pending.data.name : "", argsRaw: typeof pending.data.arguments === "string" ? pending.data.arguments : "" },
-						callView: pending.callView,
-					}),
-					null,
-					cwd,
-				);
-				continue;
-			}
-		}
-		const item = timelineItemFromEvent(entry, cwd);
-		if (!item) continue;
-		if (event?.type === "tool/call" && item.callId !== "") {
-			inflightCalls.set(item.callId, { index: items.length, data, callView: entry?.view?.for === "call" ? entry.view.view : null });
-		}
-		items.push(item);
+/** 逐条折叠处理（T-185 抽取）：单条历史事件 → 时间线条目的全部逻辑——live-chunk
+ *  累积、tool/result 原位替换、tool/call 配对登记、普通条目 push。全量重建与
+ *  增量追加共用同一实现，杜绝双实现漂移。 */
+function foldProcessEntry(state, entry, cwd) {
+	const event = eventOf(entry);
+	const data = isRecord(event?.data) ? event.data : {};
+	const items = state.items;
+	if (event?.type === "assistant/live-chunk") {
+		const attemptId = typeof data.attemptId === "string" ? data.attemptId : "";
+		const text = typeof data.chunk?.text === "string" ? data.chunk.text : "";
+		if (attemptId === "" || text === "" || !isRecord(data.chunk)) return;
+		const attempt = state.liveAttempts.get(attemptId) ?? (() => {
+			const created = { index: items.length, text: "", reasoning: "" };
+			state.liveAttempts.set(attemptId, created);
+			items.push({ id: `live:${attemptId}`, kind: "assistant", icon: "assistant", text: "", detail: null, status: "running", live: true });
+			return created;
+		})();
+		if (data.chunk.type === "reasoning-delta") attempt.reasoning += text;
+		else if (data.chunk.type === "text-delta") attempt.text += text;
+		else return;
+		items[attempt.index] = {
+			...items[attempt.index],
+			text: attempt.text,
+			detail: attempt.reasoning || null,
+			// 镜像原生 ReasoningRow：流式思考显示尾部最新行，避免与已定案首行摘要漂移。
+			summary: attempt.reasoning ? latestLineOf(attempt.reasoning) : attempt.text,
+			status: "running",
+			live: true,
+		};
+		return;
 	}
+	if (event?.type === "tool/result") {
+		const callId = toolResultCallId(data);
+		const pending = callId !== undefined ? state.inflightCalls.get(callId) : undefined;
+		if (pending !== undefined) {
+			state.inflightCalls.delete(callId);
+			items[pending.index] = timelineToolItem(
+				historyToolResultRoot(data, entry?.view?.for === "result" ? entry.view.view : null, {
+					call: { name: typeof pending.data.name === "string" ? pending.data.name : "", argsRaw: typeof pending.data.arguments === "string" ? pending.data.arguments : "" },
+					callView: pending.callView,
+				}),
+				null,
+				cwd,
+			);
+			return;
+		}
+	}
+	const item = timelineItemFromEvent(entry, cwd);
+	if (!item) return;
+	if (event?.type === "tool/call" && item.callId !== "") {
+		state.inflightCalls.set(item.callId, { index: items.length, data, callView: entry?.view?.for === "call" ? entry.view.view : null });
+	}
+	items.push(item);
+}
+
+function entrySeqOf(entry) {
+	return eventOf(entry)?.seq;
+}
+
+/** 增量折叠状态（T-185）：跨拍保留已派生条目与配对/流式累积；count/lastSeq 为
+ *  已处理游标、cwd 为构建口径（任一变化即失效整表重建）。状态随 detail 生命
+ *  周期存亡，不跨快照代际。 */
+export function createHistoryFoldState(cwd = "") {
+	return { items: [], inflightCalls: new Map(), liveAttempts: new Map(), count: 0, lastSeq: undefined, cwd };
+}
+
+/** 增量折叠（T-185）：校验纯追加（已处理前缀原样在位）后仅处理新增条目；任何
+ *  非纯追加（窗口替换/裁剪/落定替换/seq 变化）或 cwd 变化整表重建——宁全量勿
+ *  增量，杜绝静默错误内容。返回同一 state（原地更新）。 */
+export function foldHistoryAppend(state, events, cwd) {
+	const entries = Array.isArray(events) ? events : [];
+	const appendOnly = state.cwd === cwd
+		&& entries.length >= state.count
+		&& (state.count === 0 || entrySeqOf(entries[state.count - 1]) === state.lastSeq);
+	if (!appendOnly) {
+		state.items.length = 0;
+		state.inflightCalls.clear();
+		state.liveAttempts.clear();
+		state.count = 0;
+		state.lastSeq = undefined;
+		state.cwd = cwd;
+	}
+	for (let i = state.count; i < entries.length; i += 1) {
+		foldProcessEntry(state, entries[i], cwd);
+		state.count = i + 1;
+		state.lastSeq = entrySeqOf(entries[i]);
+	}
+	return state;
+}
+
+export function conversationTimelineFromHistory(history, limit = 4, cwd = "") {
+	const state = createHistoryFoldState(cwd);
+	for (const entry of Array.isArray(history) ? history : []) foldProcessEntry(state, entry, cwd);
 	const max = Math.max(0, limit);
-	return max === 0 ? [] : items.slice(-max);
+	return max === 0 ? [] : state.items.slice(-max);
+}
+
+/** 增量状态的时间线产出（T-185）：与 foldedHistoryTimeline 同一折叠分组与尾部
+ *  选择语义，但条目来自增量维护的 state.items（免去每次全窗口重建）。非变异
+ *  消费（settleWhenIdle 产出副本，不改写增量状态）。 */
+export function foldedTimelineFromFoldState(state, limit = 4, settleIdle = false) {
+	const max = Math.max(0, limit);
+	if (max === 0) return [];
+	const items = Array.isArray(state?.items) ? state.items : [];
+	const settled = settleIdle ? settleWhenIdle(items, true) : items;
+	return selectTimelineRows(foldWorkGroups(settled, Number.MAX_SAFE_INTEGER), max);
 }
 
 /** 冷 history 折叠分组时间线（R-01-017、R-01-012/AC-12～AC-15）：页内全部事件映射折叠后
@@ -1503,6 +1553,98 @@ export function pruneSubscriptions(subscriptions, visibleIds) {
  * 会话的工作区归属归一（R-01-003/AC-08）：在 title 归属判定的同一路径上同时
  * 返回工作区身份 key（路径优先、名称兜底），供徽标色相派生；无归属时两者皆空。
  */
+/** 工作区索引（T-183）：一次遍历工作区清单构建 会话id → {title, key} 查找表，
+ *  供 buildEntries/buildRecent 对全会话逐个取工作区信息时 O(1) 命中——逐会话
+ *  调用 workspaceInfoForSession 会按工作区×区会话数做字符串全扫，4700 会话下
+ *  每帧千万级比较为渲染路径最大热点。先到先得语义与 workspaceInfoForSession
+ *  的首个命中一致（items 顺序遍历、已命中键不覆写）。 */
+/** 按引用备忘（T-186）：键为 workspaceItems 数组引用，buildEntries/buildRecent
+ *  共用同一张表——工作区清单由宿主快照缓存、两次推送间引用稳定且视为不可变
+ *  （与 currentIdOf/syncJobsWatches 的引用 memo 同一约定），索引结果只读、可安全
+ *  跨调用复用；WeakMap 键随清单对象被丢弃而释放，无跨代际陈旧风险。 */
+const workspaceIndexMemo = new WeakMap();
+
+export function buildWorkspaceIndex(workspaceItems) {
+	// 非法形状的既有容错保持：非数组输入归一空索引，且不入 memo（WeakMap 键须为对象）。
+	if (!Array.isArray(workspaceItems)) return new Map();
+	const hit = workspaceIndexMemo.get(workspaceItems);
+	if (hit !== undefined) return hit;
+	const index = new Map();
+	for (const workspace of workspaceItems) {
+		if (!isRecord(workspace)) continue;
+		const title = cleanText(workspace.title);
+		if (!title || !Array.isArray(workspace.sessionIds)) continue;
+		const key = cleanText(workspace.path) || title;
+		for (const candidate of workspace.sessionIds) {
+			const id = String(candidate);
+			if (!index.has(id)) index.set(id, { title, key });
+		}
+	}
+	workspaceIndexMemo.set(workspaceItems, index);
+	return index;
+}
+
+/**
+ * statusSnapshot 覆盖层构建（R-01-002/AC-03，dsh 0.2.0 起 sessionStatus 统一状态面）：
+ * 把状态面快照携带的 pendingInteraction.kind 回填到行副本上，等待卡分类
+ * （awaiting/blocked/提问中）保持既有单一口径。状态面缺席或基快照无 byId 记录时
+ * 原样返回基快照（覆盖层不生效形态）。
+ */
+function applyStatusOverlay(snapshot, statusSnapshot) {
+	if (!(statusSnapshot instanceof Map) || statusSnapshot.size === 0 || !isRecord(snapshot?.byId)) return snapshot;
+	const byId = { ...snapshot.byId };
+	for (const [id, status] of statusSnapshot) {
+		const row = byId[id];
+		const kind = status?.pendingInteraction?.kind;
+		if (!isRecord(row) || typeof kind !== "string") continue;
+		byId[id] = { ...row, pendingInteraction: kind };
+	}
+	return { ...snapshot, byId };
+}
+
+/**
+ * 覆盖层按引用备忘（T-186）：以（基快照, statusSnapshot）双引用为 memo 键，引用均
+ * 未变即复用同一覆盖层对象不换壳——消除每帧 `{ ...byId }` + `{ ...snapshot }` 全量
+ * 克隆，并使覆盖层快照的下游按引用 memo（currentIdOf 等）帧内恒命中。键选型依据：
+ * 宿主快照两次推送间引用稳定且视为不可变（与 currentIdOf 的引用 memo 同一约定）；
+ * statusSnapshot 内容变更时宿主换新 Map 引用、内容等价则保留旧引用，故引用相等即
+ * 内容相等，无跨代际陈旧风险；双引用键无法以 WeakMap 承载，闭包单槽即够——上一帧
+ * 就是唯一需要记住的代际。
+ */
+export function createStatusOverlayMemo() {
+	let memo = null;
+	return (snapshot, statusSnapshot) => {
+		if (memo !== null && memo.base === snapshot && memo.status === statusSnapshot) return memo.overlay;
+		const overlay = applyStatusOverlay(snapshot, statusSnapshot);
+		memo = overlay === snapshot ? null : { base: snapshot, status: statusSnapshot, overlay };
+		return overlay;
+	};
+}
+
+/** waitingStarts 派生（R-01-001/AC-07，T-141）：busy 记账中 openWaitStart 为毫秒数的
+ *  会话进入阻塞等待时刻表（Map id → 毫秒），其余记录不派生；只读 busyById。 */
+function waitingStartsFrom(busyById) {
+	const waitingStarts = new Map();
+	for (const [id, record] of busyById) {
+		if (typeof record?.openWaitStart === "number") waitingStarts.set(String(id), record.openWaitStart);
+	}
+	return waitingStarts;
+}
+
+/**
+ * waitingStarts 按内容版本备忘（T-186）：busyById 原地 clear+set 变更、Map 引用恒
+ * 不变，严禁以 Map 引用作 memo 键——以调用方在全部变更点递增的 busy 内容版本号记
+ * 账，版本未变即复用上帧 Map，消除逐帧名册级重建。
+ */
+export function createWaitingStartsMemo() {
+	let memo = null;
+	return (busyById, busyVersion) => {
+		if (memo !== null && memo.version === busyVersion) return memo.map;
+		memo = { version: busyVersion, map: waitingStartsFrom(busyById) };
+		return memo.map;
+	};
+}
+
 export function workspaceInfoForSession(sessionId, workspaceItems, byId = {}) {
 	const id = String(sessionId);
 	const items = Array.isArray(workspaceItems) ? workspaceItems : [];
@@ -1641,14 +1783,28 @@ function instructionTime(row) {
  * 快照非记录、行缺 retainedBy 或计数非有限数字均按未命中处理，不抛错。
  */
 export function currentIdOf(list) {
-	const byId = isRecord(list) && isRecord(list.byId) ? list.byId : {};
+	// 按快照引用记忆化（T-183）：currentIdOf 每次调用 O(全名册) 扫描 retainedBy，
+	// 而每帧被多处调用；快照引用在两次推送间由宿主缓存稳定，WeakMap 键随快照
+	// 对象被丢弃而释放，无跨代际陈旧风险。null 结果同样入表（undefined 判未算）。
+	if (!isRecord(list)) return null;
+	const memo = currentIdMemo.get(list);
+	if (memo !== undefined) return memo;
+	const byId = isRecord(list.byId) ? list.byId : {};
+	let result = null;
 	for (const row of Object.values(byId)) {
 		if (!isRecord(row) || !isRecord(row.retainedBy)) continue;
 		const count = Number(row.retainedBy.mainView);
-		if (Number.isFinite(count) && count > 0) return typeof row?.id === "string" ? row.id : null;
+		if (Number.isFinite(count) && count > 0) {
+			result = typeof row?.id === "string" ? row.id : null;
+			break;
+		}
 	}
-	return null;
+	currentIdMemo.set(list, result);
+	return result;
 }
+
+/** currentIdOf 的按快照引用备忘（T-183）：键为列表快照对象本身。 */
+const currentIdMemo = new WeakMap();
 
 /**
  * 母会话子代理目录条目读取（dsh 0.2.0 起 subagentsByParent 移除）：取列表快照
@@ -1693,6 +1849,12 @@ export function mainTitle(byId, id) {
  *   - 主会话 pendingInteraction / completed / errorReminder → 'awaiting'（等待用户行动）
  *   - 子代理 running / pending 或存在活动后代 → 'subagent'，自身与后代均不活动则不显示
  *   - 普通 fork 虽有 parentId，但 origin 缺失，仍按独立主会话处理
+ * 入参（T-186 收敛为单 options 对象，字段与原位置参数一一对应，全部原缺省保持）：
+ *   { snapshot, workspaceItems, detailsById?, completions?, delegatingIds?,
+ *     archivedIds?, waitingStarts?, jobsBySession?, currentId? }
+ * currentId 纳入入参：渲染层对原始快照算一次后帧内复用，消除函数内 currentIdOf 的
+ * O(名册) 重扫（覆盖层不改 retainedBy，覆盖前后 currentId 同值——T-183 结论）；
+ * undefined 判缺省，保留一次 currentIdOf 兜底，直调方无需感知。
  * completions（完成确认与错误提醒，R-01-002/AC-05、AC-13、R-01-010/AC-06）：Map id →
  * { lastTurnEnd, lastTurnEndKind, lastTurnEndError, ackedAt }，由渲染层从宿主侧 ack 状态
  * 通道注入；其中完成提醒成立（completionReminder）或错误提醒成立（errorReminder）的
@@ -1715,27 +1877,57 @@ export function mainTitle(byId, id) {
  * 完成提醒与错误提醒被抑制（AC-01、AC-02）；条目携带 liveJobs（startedAt 升序）供渲染层
  * 标注数量与构建任务行（R-01-023）。子代理行不派生 liveJobs（后台任务当前仅主会话呈现）。
  */
-export function buildEntries(snapshot, workspaceItems, detailsById = {}, completions = null, delegatingIds = null, archivedIds = [], waitingStarts = null, jobsBySession = null) {
+export function buildEntries(options = {}) {
+	const {
+		snapshot,
+		workspaceItems,
+		detailsById = {},
+		completions = null,
+		delegatingIds = null,
+		archivedIds = [],
+		waitingStarts = null,
+		jobsBySession = null,
+		currentId,
+	} = options ?? {};
 	const byId = isRecord(snapshot) && isRecord(snapshot.byId) ? snapshot.byId : {};
 	const ids = Array.isArray(snapshot?.ids) ? snapshot.ids : [];
-	const current = currentIdOf(snapshot);
+	// currentId 入参化（T-186）：渲染层对原始快照算一次后帧内复用，消除函数内
+	// currentIdOf 的 O(名册) 重扫；undefined 判缺省，保留一次 currentIdOf 兜底直调。
+	const current = currentId === undefined ? currentIdOf(snapshot) : currentId;
 	const projectionsBySession = isRecord(snapshot?.projectionsBySession)
 		? snapshot.projectionsBySession
 		: {};
 	const archived = archivedIds instanceof Set
 		? new Set([...archivedIds].map((id) => String(id)))
 		: new Set((archivedIds ?? []).map((id) => String(id)));
+	// 归档判定备忘（T-183）：isArchived 沿父链上溯，本帧内被 ids 循环与
+	// descendantActiveIds 的排除判定逐 id 反复调用——每帧一张备忘 Map，链走一次
+	// 即整链入表，消除每 id 的 Set 分配与重复链走。备忘随本帧闭包消亡，不跨帧。
+	const archivedMemo = new Map();
 	const isArchived = (id) => {
+		const startKey = String(id);
+		if (archivedMemo.has(startKey)) return archivedMemo.get(startKey);
 		const seen = new Set();
 		let currentId = id;
+		let result = false;
 		while (currentId !== undefined && currentId !== null) {
 			const key = String(currentId);
-			if (archived.has(key) || seen.has(key)) return archived.has(key);
+			if (archived.has(key) || seen.has(key)) {
+				result = archived.has(key);
+				break;
+			}
+			if (archivedMemo.has(key)) {
+				result = archivedMemo.get(key);
+				break;
+			}
 			seen.add(key);
 			currentId = subagentParentId(byId[key], byId);
 		}
-		return false;
+		for (const key of seen) archivedMemo.set(key, result);
+		archivedMemo.set(startKey, result);
+		return result;
 	};
+	const workspaceIndex = buildWorkspaceIndex(workspaceItems);
 	const descendantIds = descendantActiveIds(byId, isArchived);
 	// 第一遍：层级关系 + 显示判定（show = 自身活动 || 委托周期 || 完成提醒，单点实现避免漂移）。
 	const rootIds = [];
@@ -1803,12 +1995,27 @@ export function buildEntries(snapshot, workspaceItems, detailsById = {}, complet
 		// 排序键缺失回落宿主列表时间；回落仅用于排序，显示侧以 null 承载（见 stateAt）。
 		return entered ?? instructionTime(byId[id]);
 	};
+	// 平局裁决索引按需构建（T-186 审核 Standards-4 / 复审 N1）：ids 原序首现下标入表，
+	// 比较器平局分支查表替代 ids.indexOf 的每对两次 O(名册) 线扫——同刻时间戳聚集时
+	// 的二次方退化消除。惰性构建一次性完整填充：多数帧无同刻聚集，索引无机会被消费
+	// ——每帧无条件物化 O(名册) Map 与本 task「分配清零」目标相悖，故表未建时才
+	// 一次性完整填充（首现下标、缺失归 -1），建表后平局分支只做 Map.get（O(1)/对），
+	// 不在每对比较重复迭代名册（复审 N1：填充循环写在建表语句之后会把 O(N+P)
+	// 退化成 O(P·N)）；首现下标语义与 indexOf 完全一致。
+	let idOrder = null;
 	rootIds.sort((a, b) => {
 		const byGroup = Number(isRunningEntry(b)) - Number(isRunningEntry(a));
 		if (byGroup !== 0) return byGroup;
 		const byTime = sortTime(b) - sortTime(a);
 		if (byTime !== 0) return byTime;
-		return ids.indexOf(a) - ids.indexOf(b);
+		if (idOrder === null) {
+			const order = new Map();
+			for (let i = 0; i < ids.length; i += 1) {
+				if (!order.has(ids[i])) order.set(ids[i], i);
+			}
+			idOrder = order;
+		}
+		return (idOrder.get(a) ?? -1) - (idOrder.get(b) ?? -1);
 	});
 
 	const entries = [];
@@ -1829,7 +2036,7 @@ export function buildEntries(snapshot, workspaceItems, detailsById = {}, complet
 			const previews = details.previews ?? { userPreview: "", agentPreview: "" };
 			const workspace = m.isSub
 				? { title: "", key: "" }
-				: workspaceInfoForSession(id, workspaceItems ?? [], byId);
+				: workspaceIndex.get(String(id)) ?? workspaceInfoForSession(id, workspaceItems ?? [], byId);
 			// 完成确认判定单点（R-01-002，C-040、C-064）：pendingText/waitClass/noteText/questionPreview 共用；
 			// 错误提醒（C-043）优先于完成提醒（同一回合登记只能有一个 lastTurnEndKind）。
 			const doneWait = !m.pending && m.done && !m.running && !m.delegating;
@@ -2071,7 +2278,10 @@ function isOwnActiveRow(row, byId = {}) {
  *  否则只收祖先（存在活动后代的母会话）。活动区与历史区显示判定的单点实现。 */
 function lineageActiveIds(byId, includeSelf, isExcluded = null) {
 	const ids = new Set();
-	for (const [id, row] of Object.entries(byId)) {
+	// for-in 免分配（T-183）：Object.entries 每帧分配名册规模键值对数组；for-in
+	// 遍历自有可枚举键（原型链键理论可见，byId 恒为宿主普通对象故行为等价）、零分配。
+	for (const id in byId) {
+		const row = byId[id];
 		if (isExcluded?.(id) || !isOwnActiveRow(row, byId)) continue;
 		const seen = new Set();
 		let currentId = includeSelf ? id : subagentParentId(row, byId);
@@ -2273,6 +2483,23 @@ export function liveJobsOf(jobsBySession, id) {
 	}
 	live.sort((a, b) => a.startedAt - b.startedAt);
 	return live;
+}
+
+/** jobs 快照的窗格相关签名（T-181 ①）：对全会话 live 任务行做稳定序列化。窗格对
+ *  jobs 状态的全部消费都经 liveJobsOf（提升活动区 R-01-023/AC-01、数量徽标 AC-04、
+ *  任务子卡 AC-05），签名不变的推送帧不含可观察变化，订阅侧据此跳过渲染轮。
+ *  五元组 id/kind/label/status/startedAt 即 liveJobsOf 的完整输出面；任务运行中的
+ *  输出流量不改变五元组，签名保持稳定。键序无关（parts 排序后拼接）。 */
+export function jobsPaneSignature(jobsBySession) {
+	if (!isRecord(jobsBySession)) return "";
+	const parts = [];
+	for (const id of Object.keys(jobsBySession)) {
+		const live = liveJobsOf(jobsBySession, id);
+		if (live.length === 0) continue;
+		parts.push(`${id}>${live.map((job) => [job.id, job.kind, job.label, job.status, job.startedAt].join("|")).join(";")}`);
+	}
+	parts.sort();
+	return parts.join("\n");
 }
 
 /** 后台任务工具名的友好显示映射（R-01-023/AC-05）：bash→Bash、pwsh→PowerShell、
@@ -2669,15 +2896,49 @@ export function createSessionEventSerializer() {
  * 也不入历史区。历史区不再按时间窗口或条数截断；turnEnds（id → 已知回合结束时刻）驱动
  * activityAt 精化（R-01-010、R-01-019）。
  */
-export function buildRecent(snapshot, workspaceItems, now, detailsById = {}, archivedIds = [], completions = null, delegatingIds = null, turnEnds = null, jobsBySession = null) {
+/** buildRecent 的 limit 有效性口径：仅接受非负有限数字，其余形态按全量候选处理。 */
+const isCountLimit = (value) => Number.isFinite(value) && value >= 0;
+
+/**
+ * 构建历史区条目：当前非活动的**主会话**，按最后活动时间从新到旧返回候选集合。
+ * 子代理是临时工作单元，不入历史区；归档、空会话、完成/错误提醒与委托周期中的会话
+ * 也不入历史区。历史区不再按时间窗口或条数截断；turnEnds（id → 已知回合结束时刻）驱动
+ * activityAt 精化（R-01-010、R-01-019）。
+ *
+ * 两段式（T-186）：第一阶段逐候选保留全部既有过滤谓词、只收集 { id, activityAt }
+ * 轻量键排序取前缀，第二阶段仅对入选者物化完整条目（workspace 查表、mainTitle、
+ * metadata、previews）——历史候选可达全名册规模，逐候选物化是渲染帧名册级分配的
+ * 主体；谓词取舍与排序语义（activityAt 降序、平局按 id 字典序）逐字段等价。
+ * options.limit 为非负有限数字时仅返回入选前缀，并以不可枚举 total 属性附过滤后
+ * 候选总数（调用方 recentTotal=过滤后候选总数、recentHasMore 语义由此承载；不可
+ * 枚举属性不参与 deepEqual，既有断言不受影响）；未传 limit 返回全量数组。
+ */
+export function buildRecent(options = {}) {
+	const {
+		snapshot,
+		workspaceItems,
+		now,
+		detailsById = {},
+		archivedIds = [],
+		completions = null,
+		delegatingIds = null,
+		turnEnds = null,
+		jobsBySession = null,
+		currentId,
+		limit,
+	} = options ?? {};
 	const byId = isRecord(snapshot) && isRecord(snapshot.byId) ? snapshot.byId : {};
 	const ids = Array.isArray(snapshot?.ids) ? snapshot.ids : [];
-	const current = currentIdOf(snapshot);
+	// currentId 入参化（T-186）：同 buildEntries——undefined 判缺省，保留一次 currentIdOf 兜底直调。
+	const current = currentId === undefined ? currentIdOf(snapshot) : currentId;
 	const items = Array.isArray(workspaceItems) ? workspaceItems : [];
+	const workspaceIndex = buildWorkspaceIndex(items);
 	const activeIds = activeSessionIds(byId);
 	const archived = archivedIds instanceof Set ? archivedIds : new Set(archivedIds ?? []);
-	const entries = [];
-
+	// 两段式分工：第一阶段只读行字段与已 memo 值做过滤与排序键收集，不做任何
+	// workspace/标题/模型物化；物化（workspaceInfoForSession 回退、标题与模型推导）
+	// 只发生在入选前缀上——total/hasMore 用计数维护，不依赖物化条目数。
+	const candidates = [];
 	for (const id of ids) {
 		const row = byId[id];
 		if (!isRecord(row)) continue;
@@ -2694,12 +2955,27 @@ export function buildRecent(snapshot, workspaceItems, now, detailsById = {}, arc
 		if (!Number.isFinite(updatedAt)) continue;
 		if (Number.isFinite(now) && updatedAt > now) continue;
 		const turnEnd = Number(mapValue(turnEnds, id));
-		const activityAt = Number.isFinite(turnEnd) ? Math.max(updatedAt, turnEnd) : updatedAt;
+		candidates.push({ id, activityAt: Number.isFinite(turnEnd) ? Math.max(updatedAt, turnEnd) : updatedAt });
+	}
+	// 两段式保序（T-186 审核 F1）：第一阶段收集的 candidates 仍处 ids 原序，轻量键
+	// 排序（activityAt 降序、平局按 id 字典序）必须发生在切片之前——limit 前缀才是
+	// 时间序「最近 N 条」而非名册序前 N；物化后的 entries.sort 保留作防御。
+	candidates.sort((a, b) => {
+		const byActivity = b.activityAt - a.activityAt;
+		if (byActivity !== 0) return byActivity;
+		const aId = String(a.id);
+		const bId = String(b.id);
+		return aId < bId ? -1 : aId > bId ? 1 : 0;
+	});
+	const bounded = isCountLimit(limit) ? candidates.slice(0, limit) : candidates;
+	const entries = [];
+	for (const { id, activityAt } of bounded) {
+		const row = byId[id]; // 与第一阶段同一个 byId 引用，帧内必仍为记录
 		const details = mapValue(detailsById, id) ?? {};
 		const metadata = details.model ?? modelMetadata(details.models ?? row.models);
 		// previews 不在此推导：渲染层按需 memo 计算（冷会话由 history 一次性写入 detail.previews）。
 		const previews = details.previews ?? { userPreview: "", agentPreview: "" };
-		const workspace = workspaceInfoForSession(id, items, byId);
+		const workspace = workspaceIndex.get(String(id)) ?? workspaceInfoForSession(id, items, byId);
 		entries.push({
 			id,
 			kind: "recent",
@@ -2715,7 +2991,6 @@ export function buildRecent(snapshot, workspaceItems, now, detailsById = {}, arc
 			activityAt,
 		});
 	}
-
 	entries.sort((a, b) => {
 		const byActivity = b.activityAt - a.activityAt;
 		if (byActivity !== 0) return byActivity;
@@ -2723,6 +2998,7 @@ export function buildRecent(snapshot, workspaceItems, now, detailsById = {}, arc
 		const bId = String(b.id);
 		return aId < bId ? -1 : aId > bId ? 1 : 0;
 	});
+	if (isCountLimit(limit)) Object.defineProperty(entries, "total", { value: candidates.length });
 	return entries;
 }
 
@@ -2881,4 +3157,166 @@ export function delegationActive(state, now) {
 	if (state?.mode !== "delegating") return false;
 	if (state.drainedAt == null) return true;
 	return Number.isFinite(now) && now - state.drainedAt <= SETTLE_TURN_GRACE_MS;
+}
+
+// ---- 通道增量协议（T-188）：busy/acks 通道「连接全量、变更按会话增量、落盘合帧」 ----
+// 分工契约（R-01-002/AC-10～AC-13、R-01-020/AC-02～AC-07，承诺不变、机制演进）：
+//   - 内存即改：宿主侧插件缓存 Map 是权威状态与增量广播源，变更点同步更新缓存后立即
+//     广播 `patch`（upserts，仅本次变更会话）；读-改-写循环完全在缓存上闭合。
+//   - 落盘延后：KvTable 退化为落盘通道，脏键经 createDirtyFlusher 尾沿合帧写盘。
+//   - 崩溃窗口自愈（R-01-020/AC-04）：合帧间隔内进程崩溃至多丢失该窗口的落盘写（内存
+//     态已失、磁盘停留旧值）；下次懒回填经 reconcileTurnStats 从事件全量重放收敛——
+//     磁盘水位落后则增量应用 seq > watermarkSeq 的事件补缺口，水位超前（seq 空间重编）
+//     则从空状态全量重放——两条恢复路径都不依赖落盘与内存的即时一致性，水位只前进，
+//     恢复语义与整表即写时代完全相同。
+
+/**
+ * 由全量记录与变更 id 集产出增量补丁帧（T-188）：`{ upserts: { [id]: record } }`。
+ * records 接受 `Map<string, record>` 或以会话 id 为键的普通对象；changedIds 为可迭代的
+ * 变更 id 集。畸形 id（非字符串/空串）与缺失记录（records 无该 id 或值为 null/undefined）
+ * 逐条跳过，不抛错；record 原样引用（宿主在广播点一次性 JSON 序列化，无共享可变态）。
+ * 两张通道表（acks/turnStats）均无删除路径，patch 只需 upsert、无需墓碑（T-188 差距
+ * 评估）；空 upserts 的 patch 帧仍返回（调用方以 upserts 为空判定「不广播」）。
+ */
+export function buildChannelPatch(records, changedIds) {
+	const upserts = {};
+	if (records === null || typeof records !== "object" || changedIds === null || typeof changedIds[Symbol.iterator] !== "function") {
+		return { upserts };
+	}
+	const byGet = typeof records.get === "function";
+	for (const id of changedIds) {
+		if (typeof id !== "string" || id === "") continue;
+		const record = byGet ? records.get(id) : records[id];
+		if (record === undefined || record === null) continue;
+		upserts[id] = record;
+	}
+	return { upserts };
+}
+
+/**
+ * `GET /api/busy?ids=` 查询参数解析（T-188）：逗号分隔会话 id，逐项 trim、剔除空段、
+ * 去重；解析出至少一个合法 id 且总量不超过 maxIds 时返回裁剪 id 数组，否则返回 null
+ * 表示回退全量（非法/空/超量形态统一防御，R-01-020/AC-05 懒回填触发口径不受裁剪影响）。
+ * raw 为 null/undefined（未携带 ids 参数）同样返回 null——全量响应、不触发回填。
+ */
+export function parseBusyIdsParam(raw, maxIds) {
+	if (typeof raw !== "string") return null;
+	const ids = [...new Set(raw.split(",").map((id) => id.trim()).filter((id) => id !== ""))];
+	if (ids.length === 0 || !(Number.isFinite(maxIds) && maxIds > 0) || ids.length > maxIds) return null;
+	return ids;
+}
+
+/**
+ * 脏键尾沿合帧落盘调度器（T-188）：宿主把「内存即改」与「落盘延后」解耦后，由本调度器
+ * 承载落盘节奏——markDirty 之前调用方须已完成对应键的内存更新（内存立即可读、立即可
+ * 广播），flush 在尾沿把累积的脏键集合一次性交给宿主写盘。
+ *
+ * 调度语义（尾沿合帧 + 延迟上界）：首个标脏起 intervalMs 后交付一次 flush（多次标脏合并
+ * 为一个批次）；flush 在途期间的新标脏不叠加定时器，flush 结束后按「尾沿到期时刻起的
+ * 剩余时间」补排下一轮——落盘延迟上界为 intervalMs（自首标起算），不因 flush 耗时或
+ * 持续标脏无限推迟。flush 由宿主提供并自行消费写盘错误（宿主 logger 告警、内存态继续，
+ * 见 T-188 验证矩阵异常行）；调度器不吞 flush 的拒绝——自动尾沿路径将拒绝暂存，
+ * 由下一次 flushNow/dispose 的调用方观察。批次与批次之间经单一 promise 链串行，同键
+ * 的落盘写严格有序、值取 put 调用瞬间的最新内存态，磁盘值序列是内存值序列的子序列。
+ *
+ * schedule/cancel（默认 setTimeout/clearTimeout）与 now（默认 Date.now）可注入，供
+ * 单测以假时钟驱动尾沿推进与剩余时间对齐断言。
+ *
+ * 卸载路径：dispose() 取消在途定时器并立即冲刷全部剩余脏键。宿主必须把它与
+ * domain.close() 合并进**同一个 disposer** 顺序 await——cordis 卸载对多个 effect 的
+ * disposer 是 Promise.all 并发（effect 之间无顺序保证），而 domain.close() 进入即同步
+ * 置 disposing 并拒绝后续 enqueue，分属两个 effect 的「先冲刷后关域」在并发下会被
+ * close 拒写；同一 disposer 内「await dispose()（put 排入域写链并等待完成）→
+ * await close()（幂等，runClose 先排空已排队写、后关 unit）」才是真串行。窗口外
+ * 进程消失（崩溃/强杀）不走该路径，由上文「崩溃窗口自愈」承接（R-01-020/AC-04，
+ * SSE 全量快照与懒回填保证恢复一致）。
+ */
+export function createDirtyFlusher({ flush, intervalMs, now = Date.now, schedule = setTimeout, cancel = clearTimeout } = {}) {
+	const delay = Number(intervalMs);
+	if (typeof flush !== "function") throw new TypeError("flush 必须为函数");
+	if (!Number.isFinite(delay) || !(delay > 0)) throw new TypeError("intervalMs 必须为正数毫秒");
+	const at = typeof now === "function" ? now : Date.now;
+	const scheduleFn = schedule;
+	const cancelFn = cancel;
+	let dirty = new Set();
+	let timer = null;
+	let inflight = null;
+	let storedError = null;
+
+	function pump(remaining = delay) {
+		if (timer !== null || inflight !== null) return;
+		timer = scheduleFn(runTail, remaining);
+	}
+
+	async function deliver(batch) {
+		try {
+			await flush(batch);
+		} catch (error) {
+			// 不吞错（首错保留，交由 flushNow/dispose 调用方观察）；内存态不受影响。
+			storedError = storedError ?? error;
+		}
+	}
+
+	/** 交付一批并在 settle 后接续调度（剩余时间按尾沿到期时刻对齐）。 */
+	function startBatch(batch, dueAt) {
+		inflight = deliver(batch).finally(() => {
+			inflight = null;
+			// 交付在途互斥解除后再补排：deliver 自身的 finally 先于本回调执行，
+			// 在彼处 pump 会被 inflight 互斥吞掉，脏键将滞留到下一次标脏。
+			if (dirty.size > 0) pump(Math.max(0, delay - (at() - dueAt)));
+		});
+		return inflight;
+	}
+
+	function runTail() {
+		timer = null;
+		if (inflight !== null || dirty.size === 0) return;
+		startBatch(dirty, at());
+		dirty = new Set();
+	}
+
+	/** 标脏（须在对应键内存更新之后调用）：首次标脏启动尾沿定时器，同批窗口内合并。 */
+	function markDirty(...keys) {
+		for (const key of keys) {
+			if (typeof key === "string" && key !== "") dirty.add(key);
+		}
+		if (dirty.size > 0) pump();
+	}
+
+	/** 立即冲刷：取消在途定时器、等待在途写完成、冲刷全部剩余脏键；幂等可并发调用。 */
+	async function flushNow() {
+		if (timer !== null) {
+			cancelFn(timer);
+			timer = null;
+		}
+		for (;;) {
+			if (inflight !== null) {
+				await inflight;
+				continue;
+			}
+			if (dirty.size > 0) {
+				const batch = dirty;
+				dirty = new Set();
+				await startBatch(batch, at());
+				continue;
+			}
+			if (storedError !== null) {
+				const error = storedError;
+				storedError = null;
+				throw error;
+			}
+			return;
+		}
+	}
+
+	/** 卸载冲刷（T-188）：取消定时器并冲刷剩余脏键；返回 promise 供卸载钩子 await。 */
+	async function dispose() {
+		if (timer !== null) {
+			cancelFn(timer);
+			timer = null;
+		}
+		await flushNow();
+	}
+
+	return { markDirty, flushNow, dispose };
 }
