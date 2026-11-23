@@ -218,10 +218,16 @@ export async function bootE2e({ mobileShell = false, pluginRoot = repoRoot } = {
 
 		if (mobileShell) {
 			try {
-				// 钉 3.2.0：3.2.1（2026-10-20 发布）移动壳层 header 新增 Chat/Trajectory 顶部
-				// 标签页，bbox 与窗格开关 44×38 命中盒（R-01-008/AC-07，不可缩）叠置，触发
-				// T-171 防误触断言。东家裁决：钉最后全绿版本，上游修复后再评估追新。
-				await execFileAsync("dsh", ["plugin", "--profile", "web", "add", "dsh-web-mobile@3.2.0"], { env });
+				// 壳层版本按宿主代际选择：0.2.2+ 用 3.3.6（3.2.0 在新宿主整页空白），
+				// 0.2.0/0.2.1（CI clean runner 仍为 0.2.0-rc.2）用 3.2.0——3.3.x 的 peer
+				// 范围要求 0.2.2-rc.1+，在旧宿主会被插件管理器拒绝并令 spec 跳过。
+				// 3.2.1 起 header 新增 Chat/Trajectory 标签页，spec 按有无标签行分别判定叠置。
+				const { stdout: hostVersion } = await execFileAsync("dsh", ["--version"], { env });
+				const parsed = /(\d+)\.(\d+)\.(\d+)/.exec(String(hostVersion));
+				const modernHost = parsed !== null &&
+					(Number(parsed[1]) > 0 || Number(parsed[2]) > 2 || (Number(parsed[2]) === 2 && Number(parsed[3]) >= 2));
+				const shellVersion = modernHost ? "3.3.6" : "3.2.0";
+				await execFileAsync("dsh", ["plugin", "--profile", "web", "add", `dsh-web-mobile@${shellVersion}`], { env });
 			} catch (error) {
 				const detail = String(error?.stderr ?? error?.message ?? error).split("\n").filter(Boolean).slice(-3).join(" ");
 				const skip = new Error(`移动壳层 dsh-web-mobile 不可安装，spec 跳过：${detail}`);
@@ -231,7 +237,10 @@ export async function bootE2e({ mobileShell = false, pluginRoot = repoRoot } = {
 			mark("shell");
 		}
 
-		web = spawn(DSH_LAUNCHER.bin, withLauncher(["web", "--port", "0"]), { env: launcherEnv(env), stdio: ["ignore", "pipe", "pipe"], detached: true });
+		// --no-open（T-197 发布门禁根因）：不禁止时每个 spec 都会用系统默认浏览器
+		// 打开一次 UI，全量 26 spec × 多轮 e2e 会累积成百上千个 Chrome 标签渲染
+		// 进程，占满内存后令后续 headless renderer 崩溃成白屏（随机 spec 假失败）。
+		web = spawn(DSH_LAUNCHER.bin, withLauncher(["web", "--port", "0", "--no-open"]), { env: launcherEnv(env), stdio: ["ignore", "pipe", "pipe"], detached: true });
 		// 保留 web stderr 尾部供 spec 失败时取证（宿主侧错误不在浏览器控制台出现）。
 		web.stderr.on("data", (data) => {
 			webStderr.push(String(data));

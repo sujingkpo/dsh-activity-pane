@@ -3,7 +3,9 @@
 // 挂载策略：把窗格作为 AppFrame 中 keyed `main` 槽容器的前置兄弟列插入
 // （`#root [data-slot="main"] || .parentElement` 即中列 flex，dsh 0.1.5 起原
 // `conversation` Slot 迁移为 `main` 的 `conversation` key），让外壳的让步链
-// 挤压中间栏；窄屏（<=767px）转为固定抽屉 + 浮动开关按钮。
+// 挤压中间栏；窄屏（<=767px）转为固定抽屉 + 浮动开关按钮。桌面窗格常驻，
+// 显隐与展开/收起只由用户操作决定，不随主区域在会话视图与全局面板之间切换
+// 而自动隐藏（R-01-007/AC-03、AC-05，C-114）。
 //
 // 数据来源：DSH 原生 `sessions` / `workspaces` 客户端服务（推送式快照）+ `remote`
 // 服务的部署级模型目录（session/modelCatalog）与会话日志分页（session/page，
@@ -563,18 +565,18 @@ const CSS = `
      任一等待行动即脉冲：三类等待行动行为一致（C-037）。
      底色跟随等待构成（C-040、C-043）：默认金（阻塞在即），tone=done 取完成提醒同款暗绿、
      tone=error 取错误提醒同款暗红（错误 > 阻塞 > 完成 优先级）。 */
-  background: rgba(46, 42, 26, 0.97);
+  background: rgba(42, 40, 30, 0.97);
   animation: dap-await-pulse 1.2s ease-in-out infinite;
 }
 [data-dsh-activity-pane] .dap-count[data-awaiting][data-tone="done"],
 [data-dsh-activity-pane] .dap-rail-count[data-awaiting][data-tone="done"],
 .dap-toggle[data-awaiting][data-tone="done"] .dap-toggle-count {
-  background: rgba(32, 41, 35, 0.97);
+  background: rgba(31, 36, 33, 0.97);
 }
 [data-dsh-activity-pane] .dap-count[data-awaiting][data-tone="error"],
 [data-dsh-activity-pane] .dap-rail-count[data-awaiting][data-tone="error"],
 .dap-toggle[data-awaiting][data-tone="error"] .dap-toggle-count {
-  background: rgba(40, 29, 31, 0.97);
+  background: rgba(37, 31, 32, 0.97);
 }
 @keyframes dap-await-pulse { 0%,100% { filter: brightness(1); } 50% { filter: brightness(1.3); } }
 /* 单一滚动区：活动区与最近历史同一容器滚动；touch-action/overscroll 防止
@@ -1041,7 +1043,7 @@ const CSS = `
   color: color-mix(in srgb, currentColor 58%, transparent);
 }
 [data-dsh-activity-pane] .dap-rail-count[data-awaiting] {
-  background: rgba(46, 42, 26, 0.97);
+  background: rgba(42, 40, 30, 0.97);
   animation: dap-await-pulse 1.2s ease-in-out infinite;
 }
 /* 桌面拖拽调宽手柄（R-01-015）：右缘 6px 透明命中区，拖拽实时写入 --dap-width；
@@ -1139,45 +1141,68 @@ const CSS = `
   border-color: rgba(255, 255, 255, 0.08);
   opacity: 0.8;
 }
+/* 当前会话前台态（R-01-006/AC-01、AC-06，C-115）：窗格最高视觉层——外环、外光晕与
+   内发光三层叠加，强调预算落在形状而非铺色。加粗以 box-shadow 外环实现，不改
+   border-width 与布局盒；外光晕两侧受 .dap-list 横向 8px 内边距裁切，可见「发光」
+   由内发光与外环承担（C-115）。--dap-current-color 供等待当前卡组合规则复用。 */
 [data-dsh-activity-pane] .dap-card[data-current] {
-  border-color: color-mix(in srgb, #65a0ff 75%, transparent);
-  box-shadow: 0 0 0 1px color-mix(in srgb, #65a0ff 45%, transparent), 0 0 12px color-mix(in srgb, #65a0ff 30%, transparent);
+  --dap-current-color: #8fbcff;
+  border-color: color-mix(in srgb, var(--dap-current-color) 90%, transparent);
+  box-shadow:
+    0 0 0 1.5px color-mix(in srgb, var(--dap-current-color) 60%, transparent),
+    0 0 16px color-mix(in srgb, var(--dap-current-color) 45%, transparent),
+    inset 0 0 10px color-mix(in srgb, var(--dap-current-color) 20%, transparent);
 }
-/* 等待三类卡面按色彩语义分野（R-01-002/AC-03、AC-04、AC-13，C-040、C-043）：阻塞等待
+/* 等待三类卡面按色彩语义分野（R-01-002/AC-03、AC-04、AC-13，C-040、C-043、C-115）：阻塞等待
    采用金色系催促尽快响应（自琥珀 #e8a33d 调亮调纯为金黄 #f5c542，底色同步提亮提黄——
    与旧琥珀底差异须一眼可辨，东家视觉反馈）；完成提醒采用绿色成功
    色系——深色取宿主 success 三级背景同款暗绿（green-900），底色仅保留轻微绿色色偏；
    错误提醒采用红色错误色系（与时间线错误分组行同源 #f06a72），警示会话出错。
-   --dap-wait-color 供状态点与末行胶囊共用的类别色相。 */
+   --dap-wait-color 供状态点与末行胶囊共用的类别色相。三类卡整体降权（C-115）：描边统一 34%、外环 22%，底色向
+   活动卡底色收窄、投影减弱，不再以整卡铺色压过当前会话前台态；强度一致仅色相随类别区分。 */
 [data-dsh-activity-pane] .dap-card[data-kind="awaiting"][data-wait="blocked"],
 [data-dsh-activity-pane] .dap-card[data-kind="awaiting"][data-wait="done"],
 [data-dsh-activity-pane] .dap-card[data-kind="awaiting"][data-wait="error"] {
-  box-shadow: 0 0 0 1px color-mix(in srgb, var(--dap-wait-color) 35%, transparent), 0 6px 16px rgba(0,0,0,.3);
+  box-shadow: 0 0 0 1px color-mix(in srgb, var(--dap-wait-color) 22%, transparent), 0 4px 12px rgba(0,0,0,.22);
 }
 [data-dsh-activity-pane] .dap-card[data-kind="awaiting"][data-wait="blocked"] {
   --dap-wait-color: #f5c542;
-  border-color: color-mix(in srgb, #f5c542 55%, transparent);
+  border-color: color-mix(in srgb, #f5c542 34%, transparent);
   /* 金黄底：r/g 通道接近（明度较琥珀底更亮）、b 通道明显压低，扫一眼即金黄而非橙棕。 */
-  background: rgba(46, 42, 26, 0.97);
+  background: rgba(42, 40, 30, 0.97);
 }
 [data-dsh-activity-pane] .dap-card[data-kind="awaiting"][data-wait="done"] {
   --dap-wait-color: #58c98f;
-  border-color: color-mix(in srgb, #58c98f 55%, transparent);
-  /* 底色仅保留轻微绿色色偏（g 通道高于 r/b 均值约 +7.5，与金色面的暖偏同级），
-     不用宿主 green-900 全饱和值——整卡大面积铺色时过绿过亮抢视线（东家视觉反馈）。 */
-  background: rgba(32, 41, 35, 0.97);
+  border-color: color-mix(in srgb, #58c98f 34%, transparent);
+  /* 底色仅保留轻微绿色色偏（g 通道高于 r/b 均值约 +4），且弱于当前会话前台态；
+     不用宿主 green-900 全饱和值——整卡大面积铺色时过绿过亮抢视线（东家视觉反馈，C-115）。 */
+  background: rgba(31, 36, 33, 0.97);
 }
 [data-dsh-activity-pane] .dap-card[data-kind="awaiting"][data-wait="error"] {
   --dap-wait-color: #f06a72;
-  border-color: color-mix(in srgb, #f06a72 55%, transparent);
-  background: rgba(40, 29, 31, 0.97);
+  border-color: color-mix(in srgb, #f06a72 34%, transparent);
+  background: rgba(37, 31, 32, 0.97);
 }
-/* 等待卡同为当前会话时描边/光晕回归蓝色高亮（R-01-006/AC-01）：基态 [data-current]
-   与 [data-kind="awaiting"] 同优先级且定义在前，深色下被橙色描边顶掉；组合选择器
-   （0-4-0）压过两者，深浅主题同值。等待状态仍由圆点、等待徽标与底色承载。 */
+/* 等待卡同为当前会话时描边/光晕回归蓝色前台态（R-01-006/AC-01、AC-06）：基态 [data-current]
+   与 [data-kind="awaiting"] 同优先级且定义在前，深色下被等待色描边顶掉；组合选择器
+   （0-4-0）压过两者。等待状态仍由圆点、等待徽标与底色承载。 */
 [data-dsh-activity-pane] .dap-card[data-kind="awaiting"][data-current] {
-  border-color: color-mix(in srgb, #65a0ff 75%, transparent);
-  box-shadow: 0 0 0 1px color-mix(in srgb, #65a0ff 45%, transparent), 0 0 12px color-mix(in srgb, #65a0ff 30%, transparent);
+  border-color: color-mix(in srgb, var(--dap-current-color) 90%, transparent);
+  box-shadow:
+    0 0 0 1.5px color-mix(in srgb, var(--dap-current-color) 60%, transparent),
+    0 0 16px color-mix(in srgb, var(--dap-current-color) 45%, transparent),
+    inset 0 0 10px color-mix(in srgb, var(--dap-current-color) 20%, transparent);
+}
+/* 当前会话后台态（R-01-006/AC-03、AC-06，C-115）：选中但主区域显示全局面板——保留蓝色
+   可辨、强度低于前台态且不强于等待三类卡。东家反馈后台态蓝框过暗：经确认放开「不得强于等待卡」的比较口径后，
+   描边提到 50%、1px 环与 14px 柔光可辨；仍全面低于前台态，且不形成整卡彩色铺面。须定义在等待当前卡组合之后
+   （同优先级后定义者胜，完成提醒卡即当前会话时同样转后台态）。 */
+[data-dsh-activity-pane] .dap-card[data-current]:not([data-foreground]) {
+  border-color: color-mix(in srgb, var(--dap-current-color) 50%, transparent);
+  box-shadow:
+    0 0 0 1px color-mix(in srgb, var(--dap-current-color) 42%, transparent),
+    0 0 14px color-mix(in srgb, var(--dap-current-color) 26%, transparent),
+    inset 0 0 10px color-mix(in srgb, var(--dap-current-color) 10%, transparent);
 }
 /* 所有卡片统一提供可见的悬停反馈；不覆盖当前/等待态自身的颜色语义。
    性能：由 filter: brightness(1.12) 改为等效的实色悬停底（基数 29,31,37 提亮 12%）。
@@ -1438,20 +1463,21 @@ body:not([data-ds-dark-theme]) [data-dsh-activity-pane] .dap-workspace {
   font-variant-numeric: tabular-nums;
 }
 [data-dsh-activity-pane] .dap-jobs-chip[hidden] { display: none; }
-/* jobs-only 呈现门控（R-01-023/AC-11）：回合已结束仍有在跑后台任务时，卡根打
-   data-jobs-only，数量注以 dap-pulse 同节奏闪烁（与 AC-09 状态点同源同周期）；
-   自身回合运行中与阻塞等待不打标。闪烁由 CSS 动画承载，不引入 JS 周期性工作
-   （R-01-025/AC-08 静默门禁不受影响）。 */
-[data-dsh-activity-pane] .dap-card[data-jobs-only="true"] .dap-jobs-chip {
+/* 等待态数量注闪烁门控（R-01-023/AC-11）：回合已结束（等待态、非阻塞等待）仍有在跑后台
+   任务时，卡根打 data-jobs-blink，数量注以 dap-pulse 同节奏闪烁（与 AC-09 状态点同源同周期）；
+   自身回合运行中、阻塞等待与最近历史卡不打标（blinking 恒假）。闪烁由 CSS 动画承载，
+   不引入 JS 周期性工作（R-01-025/AC-08 静默门禁不受影响）。 */
+[data-dsh-activity-pane] .dap-card[data-jobs-blink="true"] .dap-jobs-chip {
   animation: dap-pulse 1.2s ease-in-out infinite;
 }
 /* 同门控暂停 R-01-009/AC-09 的圆点闪烁承诺：时间线执行中行圆点与卡片标题行状态点
-   静止（着色与光晕不变），数量注成为卡片唯一运动元素——表明会话当前没有 LLM 活动、
-   仅有后台任务活动；状态结束后随卡根属性复位恢复呼吸。 */
-[data-dsh-activity-pane] .dap-card[data-jobs-only="true"] .dap-trace-item[data-status="running"]::before {
+   静止（着色与光晕不变），表明会话当前没有 LLM 活动、仅有后台任务活动；等待态末行
+   胶囊与正文的脉冲由完成/错误提醒语义承载（R-01-002/AC-08），不受本条约束。
+   状态结束后随卡根属性复位恢复呼吸。 */
+[data-dsh-activity-pane] .dap-card[data-jobs-blink="true"] .dap-trace-item[data-status="running"]::before {
   animation: none;
 }
-[data-dsh-activity-pane] .dap-card[data-jobs-only="true"] .dap-dot {
+[data-dsh-activity-pane] .dap-card[data-jobs-blink="true"] .dap-dot {
   animation: none;
 }
 /* 后台任务子卡（R-01-023/AC-05、AC-07）：与子代理卡同构的两行卡面，底色在子代理卡
@@ -1743,12 +1769,12 @@ body:not([data-ds-dark-theme]) [data-dsh-activity-pane] .dap-workspace {
    兄弟、仍远低于宿主任何覆盖层（移动壳层抽屉 1300 / 遮罩 1250 / 菜单 1100），
    抽屉滑入即被正常遮挡；同时免疫宿主 header 内 absolute 装饰的意外覆盖。 */
 .dap-toggle[data-embedded] {
-  position: static;
+  position: relative;
   margin-right: 8px;
   flex: none;
   width: max-content; max-width: 64px; min-width: 44px;
   height: 38px; min-height: 38px;
-  z-index: 1;
+  z-index: 2;
 }
 /* hero 形态（T-167）：标题行不可得（宿主 data-phase="hero"，英雄页/空白会话）
    时贴靠宿主侧栏展开按钮（dsh-web-mobile ⊡，data-mobile-nav="fab"/"toggle"）
@@ -1771,7 +1797,7 @@ body:not([data-ds-dark-theme]) [data-dsh-activity-pane] .dap-workspace {
 }
 /* 徽标等待态：执行色底 + 呼吸动画（有待执行行动时点亮）。 */
 .dap-toggle[data-awaiting] .dap-toggle-count {
-  background: rgba(46, 42, 26, 0.97);
+  background: rgba(42, 40, 30, 0.97);
   animation: dap-await-pulse 1.2s ease-in-out infinite;
 }
 /* 移动端抽屉透明遮罩：抽屉打开时铺满视口、点击收起抽屉（R-01-008/AC-03）。
@@ -1873,41 +1899,56 @@ body:not([data-ds-dark-theme]) [data-dsh-activity-pane] .dap-card[data-kind="rec
   background: rgb(243, 244, 246);
   border-color: var(--dsw-alias-border-l2, rgba(0, 0, 0, 0.1));
 }
-/* 当前会话高亮（R-01-006/AC-01）：蓝色描边/光晕两主题同值，但浅色块必须在
-   [data-kind] 覆盖之后重声明——浅色 .dap-card/:hover/[data-kind] 规则的优先级均高于
-   基态 [data-current] 规则，不重声明则浅色下选中描边与光晕被顶掉。 */
+/* 当前会话前台态（R-01-006/AC-01、AC-06）：浅色底上亮蓝对比不足，取深一档蓝
+   #2f7cf6；光晕 alpha 亦低于深色（浅底大光晕易发脏）。浅色块必须在 [data-kind] 覆盖
+   之后重声明——浅色 .dap-card/:hover/[data-kind] 规则的优先级均高于基态 [data-current]
+   规则，不重声明则浅色下选中描边与光晕被顶掉。 */
 body:not([data-ds-dark-theme]) [data-dsh-activity-pane] .dap-card[data-current] {
-  border-color: color-mix(in srgb, #65a0ff 75%, transparent);
-  box-shadow: 0 0 0 1px color-mix(in srgb, #65a0ff 45%, transparent), 0 0 12px color-mix(in srgb, #65a0ff 30%, transparent);
+  --dap-current-color: #2f7cf6;
+  border-color: color-mix(in srgb, var(--dap-current-color) 88%, transparent);
+  box-shadow:
+    0 0 0 1.5px color-mix(in srgb, var(--dap-current-color) 55%, transparent),
+    0 0 16px color-mix(in srgb, var(--dap-current-color) 30%, transparent),
+    inset 0 0 10px color-mix(in srgb, var(--dap-current-color) 12%, transparent);
+}
+/* 当前会话后台态（R-01-006/AC-03、AC-06）：浅色取 46% 描边 + 1px 环 + 12px 柔光，同样全面低于浅色前台态；
+   须定义在浅色前台态之后同优先级后定义者胜。 */
+body:not([data-ds-dark-theme]) [data-dsh-activity-pane] .dap-card[data-current]:not([data-foreground]) {
+  border-color: color-mix(in srgb, var(--dap-current-color) 46%, transparent);
+  box-shadow:
+    0 0 0 1px color-mix(in srgb, var(--dap-current-color) 38%, transparent),
+    0 0 12px color-mix(in srgb, var(--dap-current-color) 20%, transparent),
+    inset 0 0 10px color-mix(in srgb, var(--dap-current-color) 8%, transparent);
 }
 
+/* 等待三类卡浅色底色向白收（C-115）：保留类别色偏但不再整卡铺亮，强度低于当前会话前台态。 */
 body:not([data-ds-dark-theme]) [data-dsh-activity-pane] .dap-card[data-kind="awaiting"][data-wait="blocked"] {
-  background: rgb(253, 244, 208);
+  background: color-mix(in srgb, rgb(253, 244, 208) 55%, #fff);
 }
 /* 完成提醒卡浅色主题取宿主 success 三级背景别名（R-01-002/AC-04，C-040）：淡绿成功底。 */
 body:not([data-ds-dark-theme]) [data-dsh-activity-pane] .dap-card[data-kind="awaiting"][data-wait="done"] {
-  background: var(--dsw-alias-state-success-tertiary, rgb(230, 250, 237));
+  background: color-mix(in srgb, var(--dsw-alias-state-success-tertiary, rgb(230, 250, 237)) 55%, #fff);
 }
 /* 错误提醒卡浅色主题：与深色错误红同源的淡红错误底（C-043）。 */
 body:not([data-ds-dark-theme]) [data-dsh-activity-pane] .dap-card[data-kind="awaiting"][data-wait="error"] {
-  background: rgb(252, 233, 234);
+  background: color-mix(in srgb, rgb(252, 233, 234) 55%, #fff);
 }
 /* 数量徽标等待态浅色主题覆盖：默认金色跟随阻塞卡、tone=done 跟随完成卡别名、
-  tone=error 跟随错误卡淡红（R-01-002/AC-06，无描边与外环）。 */
+  tone=error 跟随错误卡淡红（R-01-002/AC-06，无描边与外环；底色与卡面同值）。 */
 body:not([data-ds-dark-theme]) [data-dsh-activity-pane] .dap-count[data-awaiting],
 body:not([data-ds-dark-theme]) [data-dsh-activity-pane] .dap-rail-count[data-awaiting],
 body:not([data-ds-dark-theme]) .dap-toggle[data-awaiting] .dap-toggle-count {
-  background: rgb(253, 244, 208);
+  background: color-mix(in srgb, rgb(253, 244, 208) 55%, #fff);
 }
 body:not([data-ds-dark-theme]) [data-dsh-activity-pane] .dap-count[data-awaiting][data-tone="done"],
 body:not([data-ds-dark-theme]) [data-dsh-activity-pane] .dap-rail-count[data-awaiting][data-tone="done"],
 body:not([data-ds-dark-theme]) .dap-toggle[data-awaiting][data-tone="done"] .dap-toggle-count {
-  background: var(--dsw-alias-state-success-tertiary, rgb(230, 250, 237));
+  background: color-mix(in srgb, var(--dsw-alias-state-success-tertiary, rgb(230, 250, 237)) 55%, #fff);
 }
 body:not([data-ds-dark-theme]) [data-dsh-activity-pane] .dap-count[data-awaiting][data-tone="error"],
 body:not([data-ds-dark-theme]) [data-dsh-activity-pane] .dap-rail-count[data-awaiting][data-tone="error"],
 body:not([data-ds-dark-theme]) .dap-toggle[data-awaiting][data-tone="error"] .dap-toggle-count {
-  background: rgb(252, 233, 234);
+  background: color-mix(in srgb, rgb(252, 233, 234) 55%, #fff);
 }
 body:not([data-ds-dark-theme]) [data-dsh-activity-pane] .dap-pct {
   color: var(--dsw-alias-state-success-primary, #22c55e);
@@ -2162,6 +2203,9 @@ function apply(ctx) {
 	let workspaceUnsubscribe = null;
 	let pendingUnsubscribe = null;
 	let jobsUnsubscribe = null;
+	/** 布局 store 服务代际与其 panelInfo 订阅（R-01-006/AC-03、AC-05，C-115）。 */
+	let layoutService = null;
+	let panelUnsubscribe = null;
 	// jobs 快照的窗格相关签名基线（T-181 ①）：脏检查跳过签名不变的推送帧。
 	let lastJobsSignature = null;
 	/** jobs 快照 rows 读取单点（T-181 ①）：订阅回调与基线重置共用同一取法。 */
@@ -3587,18 +3631,58 @@ function apply(ctx) {
 			const cluster = head !== null && (head.tagName === "NAV" || head.querySelector("nav") !== null)
 				? head
 				: null;
+			// 嵌入后避让已占左缘的宿主控件：壳层目录开关在 actions 槽（不在 target 内），
+			// 窄视口宿主的 Open sidebar 则在 headerLeading 内。宿主控件可能晚于本次落位
+			// 出现，故 settled 分支也重算；按当前 margin 增量修正，幂等不振荡。
+			const seatOffset = () => {
+				const rect = toggle.getBoundingClientRect();
+				const localRight = [...target.querySelectorAll("button, a, [role='button'], input")]
+					.filter((el) => el !== toggle && !toggle.contains(el))
+					.map((el) => el.getBoundingClientRect())
+					.filter((r) => r.width > 0 && r.height > 0 && r.right <= rect.right &&
+						r.bottom > rect.top && r.top < rect.bottom)
+					.reduce((right, r) => Math.max(right, r.right), 0);
+				const shellRight = shellToggle !== undefined ? shellToggle.getBoundingClientRect().right : 0;
+				// 0.2.2 窄视口新增宿主自己的浮动侧栏开关（aria-label Open sidebar，
+				// visible），它不在 header 子树内；同样按可见命中盒避让，隐藏的侧栏内
+				// 同名按钮（visibility:hidden）不计。
+				const hostRight = [...document.querySelectorAll('button[aria-label="Open sidebar"], button[aria-label="Collapse sidebar"]')]
+					.filter((el) => el !== toggle && getComputedStyle(el).visibility === "visible")
+					.map((el) => el.getBoundingClientRect())
+					.filter((r) => r.width > 0 && r.height > 0 && r.right <= rect.right &&
+						r.bottom > rect.top && r.top < rect.bottom)
+					.reduce((right, r) => Math.max(right, r.right), 0);
+				const anchorRight = Math.max(localRight, shellRight, hostRight);
+				const current = parseFloat(toggle.style.marginLeft) || 0;
+				const next = Math.max(0, Math.round(current + anchorRight + 8 - rect.left));
+				toggle.style.marginLeft = next > 0 ? `${next}px` : "";
+				// 3.3.x 壳层在标题行下新增 Chat/Trajectory 标签行，标签的透明命中带上缘
+				// 伸入标题行底部；开关保持 44×38 并以 relative+z-index 2 置顶，叠置带命中
+				// 归开关，标签可见文字（y≥40）不被遮挡（R-01-008/AC-04，T-203）。
+				toggle.style.height = "";
+				toggle.style.minHeight = "";
+				toggle.style.alignSelf = "";
+			};
 			const settled = toggle.parentElement === target && toggle.hasAttribute("data-embedded") &&
 				(cluster !== null ? toggle.nextSibling === cluster : target.firstElementChild === toggle);
-			if (settled) return;
+			if (settled) {
+				seatOffset();
+				return;
+			}
 			if (cluster !== null) target.insertBefore(toggle, cluster);
 			else target.prepend(toggle);
 			toggle.setAttribute("data-embedded", "");
 			toggle.removeAttribute("data-hero");
 			// 定位关键量内联钉死：嵌入态回归文档流不依赖样式表状态（东家真机
 			// 疑似样式与脚本状态失配，T-164）；样式表只承担外观。
-			toggle.style.position = "static";
+			// 嵌入态也建立定位上下文：壳层标签行按钮的透明内边距带伸入标题行底部且
+			// DOM 在后，static 元素的 z-index 不生效会被标签抢走命中；relative + 1
+			// 让叠置带内的点击归开关，且不改变布局盒与行首顺序。
+			toggle.style.position = "relative";
+			toggle.style.zIndex = "2";
 			toggle.style.top = "";
 			toggle.style.left = "";
+			seatOffset();
 			return;
 		}
 		// hero 形态：锚定宿主侧栏展开按钮（⊡）右侧。toggle/fab 属性值互斥（会话头
@@ -3630,21 +3714,26 @@ function apply(ctx) {
 		toggle.setAttribute("data-hero", "");
 		// 定位关键量内联钉死（T-164 策略）：absolute 几何不依赖样式表状态；
 		// 38 为样式表 height 缺省，量测失败时保底。
-		// 几何取锚的布局坐标（offsetLeft/Top/Width/Height）而非视口 rect（T-172）：
-		// 两者同为 frame 直系子项、offsetParent 同为 frame，布局坐标即 frame 内
-		// absolute 坐标本身；视口 rect 含 frame 自身位移（iOS rubber-band/滚动期
-		// 合成层位移），烘进 frame 内坐标等于把该位移重复计入一次——位移期间每次
-		// 重落位都让开关相对 ⊡ 多漂一份位移（实测 40px 位移重落位后总位移 80px），
-		// 且离散重落位呈顿挫。布局坐标不受祖先 transform 影响，重落位幂等稳定。
+		// 几何取「相对 frame 的 rect 差」（T-172、T-203）：frame 自身位移（rubber-band/
+		// 滚动期合成层位移）在差中抵消，重落位幂等，与布局坐标口径等价；且不依赖
+		// offsetParent——3.3.x 壳层把 ⊡ 移入带 transform 的头部容器，offsetParent 不再是
+		// frame，旧的 offsetLeft 算式会把开关落在壳层开关左侧。
+		const frameRect = frame.getBoundingClientRect();
+		const fabRect = fabEl.getBoundingClientRect();
 		const toggleHeight = toggle.offsetHeight || 38;
 		toggle.style.position = "absolute";
-		toggle.style.top = `${Math.round(fabEl.offsetTop + (fabEl.offsetHeight - toggleHeight) / 2)}px`;
-		toggle.style.left = `${Math.round(fabEl.offsetLeft + fabEl.offsetWidth + 8)}px`;
+		toggle.style.marginLeft = "";
+		toggle.style.height = "";
+		toggle.style.minHeight = "";
+		toggle.style.alignSelf = "";
+		toggle.style.top = `${Math.round(fabRect.top - frameRect.top + (fabRect.height - toggleHeight) / 2)}px`;
+		toggle.style.left = `${Math.round(fabRect.left - frameRect.left + fabRect.width + 8)}px`;
 	}
 
-	// 桌面判定与"真实参与布局"：中间列切为行方向，窗格固定宽、会话根弹性填充
-	// 剩余宽度（flex:1 + min-width:0），让会话内容（标题/tabs/滚动区/输入框）
-	// 被真实挤到窗格右侧，且聊天列在增宽的会话带内自动居中。
+	// 桌面判定与"真实参与布局"：中间列切为行方向，窗格固定宽、主内容根弹性填充
+	// 剩余宽度（flex:1 + min-width:0），让会话或全局面板内容被真实挤到窗格右侧；
+	// 聊天列在增宽的会话带内自动居中。窗格显隐与展开/收起只由用户操作决定，
+	// 不随主区域页面切换自动收起（R-01-007/AC-03、AC-05，C-114）。
 	const desktopQuery = window.matchMedia("(min-width: 768px)");
 	/** 找到作为 center 弹性子项的真实会话盒（跳过 display:contents 占位层）。 */
 	function conversationFlexItem(center) {
@@ -3662,10 +3751,82 @@ function apply(ctx) {
 		}
 		return candidate;
 	}
-	/** 中间列布局接管（R-01-008/AC-01、R-01-015）。
-	 *  @param {boolean} forceRelease 为真时无条件清空接管样式（窗格被停用、元素即将
+	/** 当前 main 槽 entry 的根盒（跳过 display:contents 占位层）。全局面板没有会话
+	 *  滚动区，主内容根只能从槽容器的 entry 根取（R-01-007/AC-04）。 */
+	let entryFlexWarned = false;
+	function entryFlexItem(seat) {
+		let node = seat.firstElementChild;
+		while (node !== null) {
+			let display = "";
+			try {
+				display = window.getComputedStyle(node).display;
+			} catch (error) {
+				if (!entryFlexWarned) {
+					entryFlexWarned = true;
+					console.warn("[dsh-activity-pane] 主内容根 display 读取失败，回退会话根锚点", error);
+				}
+				// 读取失败不猜层级：返回 null 由 mainContentFlexItem 回退到滚动区
+				// 锚定的会话根，避免把 flex 落到 display 未知的盒。
+				return null;
+			}
+			if (display !== "contents") return node;
+			node = node.firstElementChild;
+		}
+		return null;
+	}
+	/** 中列当前主内容的弹性盒：优先当前 entry 根（全局面板与页面切换窗口期都能
+	 *  命中），回退到滚动区锚定的会话根（hero/加载态同样有滚动区）。 */
+	function mainContentFlexItem(center, seat) {
+		return entryFlexItem(seat) ?? conversationFlexItem(center);
+	}
+	/** 恢复中间列的外壳默认列布局，返回是否发生变化。 */
+	function resetCenterColumn(center) {
+		let changed = false;
+		if (center.style.flexDirection !== "") {
+			center.style.flexDirection = "";
+			changed = true;
+		}
+		if (center.style.alignItems !== "") {
+			center.style.alignItems = "";
+			changed = true;
+		}
+		return changed;
+	}
+	/** 清除主内容根的弹性填充，返回是否发生变化。 */
+	function resetContentFlex(flex) {
+		if (flex === null) return false;
+		let changed = false;
+		if (flex.style.flex !== "") {
+			flex.style.flex = "";
+			changed = true;
+		}
+		if (flex.style.minWidth !== "") {
+			flex.style.minWidth = "";
+			changed = true;
+		}
+		return changed;
+	}
+	/** 窗格与开关的可见性单点：桌面窗格常驻，显隐只由用户折叠态决定。当前版本不产生
+	 *  内联 display:none，这里只做防御性清理（宿主重挂载或旧实例窗口期），不提供自动
+	 *  隐藏路径（R-01-007/AC-03、AC-05，C-114）。 */
+	function ensurePaneVisible(pane, toggle) {
+		let changed = false;
+		for (const el of [pane, toggle]) {
+			if (el.style.display !== "") {
+				el.style.display = "";
+				changed = true;
+			}
+		}
+		return changed;
+	}
+	/** 中间列布局接管（R-01-008/AC-01、R-01-015）。上游 0.22 起主内容根取当前 main entry
+	 *  根盒（跳过 display:contents 占位层）：会话视图为会话根、全局面板为页面根，故窗格常驻与
+	 *  页面切换都不再需要收起。
+	 *  @param {Element} [pane] 窗格元素；释放路径可不传（此时跳过显隐清理）。
+	 *  @param {Element} [toggle] 窄条开关元素；同上。
+	 *  @param {boolean} [forceRelease] 为真时无条件清空接管样式（窗格被停用、元素即将
 	 *    从文档里摘掉，没人再负责还原——不还原的话行方向与 flex:1 会留在宿主外壳上）。 */
-	function applyLayout(forceRelease) {
+	function applyLayout(pane, toggle, forceRelease) {
 		const seat = document.querySelector(CONVERSATION_SELECTOR);
 		if (seat === null || seat.parentElement === null) return;
 		const center = seat.parentElement;
@@ -3676,28 +3837,16 @@ function apply(ctx) {
 		if (forceRelease === true || !desktopQuery.matches || paneDock === "right") {
 			// 移动端：抽屉脱离文档流（fixed），不参与主会话布局；恢复外壳默认
 			// 列布局，避免行方向扰动移动端主会话显示（R-01-008）。
-			if (center.style.flexDirection !== "") {
-				center.style.flexDirection = "";
-				changed = true;
-			}
-			if (center.style.alignItems !== "") {
-				center.style.alignItems = "";
-				changed = true;
-			}
-			const flex = conversationFlexItem(center);
-			if (flex !== null) {
-				if (flex.style.flex !== "") {
-					flex.style.flex = "";
-					changed = true;
-				}
-				if (flex.style.minWidth !== "") {
-					flex.style.minWidth = "";
-					changed = true;
-				}
-			}
+			if (ensurePaneVisible(pane, toggle)) changed = true;
+			if (resetCenterColumn(center)) changed = true;
+			if (resetContentFlex(mainContentFlexItem(center, seat))) changed = true;
 			if (changed) notifyLayoutChange();
 			return;
 		}
+		// 桌面：窗格常驻，用户未折叠时保持展开宽度、折叠后保持窄条；页面切换、
+		// 宿主重渲染与全局面板占屏都不改变该形态（R-01-007/AC-03、AC-05）。
+		// 中列始终为「窗格 + 主内容」行布局，主内容按当前 entry 弹性填充余宽。
+		if (ensurePaneVisible(pane, toggle)) changed = true;
 		if (center.style.flexDirection !== "row") {
 			center.style.flexDirection = "row";
 			changed = true;
@@ -3706,7 +3855,7 @@ function apply(ctx) {
 			center.style.alignItems = "stretch";
 			changed = true;
 		}
-		const flex = conversationFlexItem(center);
+		const flex = mainContentFlexItem(center, seat);
 		if (flex !== null) {
 			if (flex.style.flex !== "1 1 0%") {
 				flex.style.flex = "1 1 0%";
@@ -4068,8 +4217,24 @@ function apply(ctx) {
 	// 降级缺席，acks/busy SSE 重建与渲染管线补齐不受影响；reconnect 抛错同样不外溢。
 	let connHiddenAt = 0;
 	let connResumeAt = 0;
+	/** 触屏形态判定（T-192）：半开死连接是移动 OS 挂起特有的失效形态，桌面浏览器与
+	 *  桌面安装版 PWA 由连接层自身的关闭/错误路径承载——真机探针实证桌面主动 reconnect
+	 *  是纯代价：generation 重建的快照重放中间态会让全卡 displayTitle 短暂退化为工作区
+	 *  派生名再恢复，叠加时长跳变构成整窗格刷新风暴。触屏形态以「主输入无 hover 且主
+	 *  指针为触屏」单口径判定（DOMAIN：触屏形态，与视口口径的移动端点相区分）——手机/
+	 *  平板以触屏为主输入的任何浏览器形态命中；桌面鼠标主输入的形态（含触屏笔记本、
+	 *  平板外接指针设备）不命中。判定不可用视为非触屏，通道降级缺席（与软依赖降级同
+	 *  语义）。 */
+	function isTouchFormFactor() {
+		try {
+			return window.matchMedia?.("(hover: none) and (pointer: coarse)")?.matches === true;
+		} catch {
+			return false;
+		}
+	}
 	function resumeShellConnection(hiddenMs) {
 		if (disposed) return;
+		if (!isTouchFormFactor()) return;
 		let connection = null;
 		try {
 			connection = ctx.get("connection") ?? null;
@@ -4671,6 +4836,32 @@ function apply(ctx) {
 		jobWatchById.clear();
 	}
 
+	/** 当前全局面板 id（R-01-006/AC-03、AC-04，C-115）：布局 store 的
+	 *  `panelInfo.activePanelId` 为 null 表示主区域显示会话视图，非 null 表示插件页等
+	 *  全局面板在屏。软依赖——服务缺失或读取失败按会话视图（null）处理，退回窗格跨页
+	 *  常驻前的语义，不产生永久后台态。 */
+	function activePanelId() {
+		try {
+			return ctx.get("layout")?.panelInfo?.getSnapshot?.()?.activePanelId ?? null;
+		} catch {
+			return null;
+		}
+	}
+	/** 全局面板态订阅（R-01-006/AC-03、AC-05，C-115）：layout 服务可能晚于插件挂载注册
+	 *  或被代际替换，故不并入 installServiceSubscriptions 的一次性代际分支，而在 setup
+	 *  与每轮节流渲染前按服务身份补订/换订。页面切换不改其它渲染签名分量，缺少本订阅
+	 *  时当前卡的前台/后台态只能等下一次其它事件才刷新。 */
+	function installPanelSubscription() {
+		const next = ctx.get("layout") ?? null;
+		if (next === layoutService) return;
+		panelUnsubscribe?.();
+		layoutService = next;
+		try {
+			panelUnsubscribe = layoutService?.panelInfo?.subscribe?.(queueSync) ?? null;
+		} catch {
+			panelUnsubscribe = null;
+		}
+	}
 	function installServiceSubscriptions() {
 		const nextSessions = ctx.get("sessions");
 		const nextWorkspaces = ctx.get("workspaces");
@@ -5194,7 +5385,8 @@ function apply(ctx) {
 		if (toggle.parentElement !== null) toggle.remove();
 		backdrop.removeAttribute("data-drawer-open");
 		// 中间列的行方向与 flex:1 是本插件写进宿主外壳的内联样式：没有窗格了必须还原。
-		applyLayout(true);
+		// 释放路径不传 pane/toggle：显隐清理只在窗格仍存在时做。
+		applyLayout(undefined, undefined, true);
 	}
 
 	/** 回收已脱手的窗格控件绑定（R1 泄漏修复）。
@@ -5439,7 +5631,7 @@ function apply(ctx) {
 			const row = makeEl("div", "dap-row");
 			// 行内工作区名胶囊（R-01-021/AC-10）：行尾耗时之前，仅紧凑档显示（CSS 门控）；
 			// 固定宽行尾使会话标题起点在各卡间对齐（东家反馈，T-185）。
-			row.append(makeEl("span", "dap-dot"), makeEl("span", "dap-title"), makeWorkspacePill(), makeEl("span", "dap-total-time"));
+			row.append(makeEl("span", "dap-dot"), makeEl("span", "dap-title"), makeEl("span", "dap-jobs-chip"), makeWorkspacePill(), makeEl("span", "dap-total-time"));
 			const userLine = makeEl("div", "dap-history-line");
 			userLine.dataset.role = "user";
 			const userIcon = makeEl("span", "dap-history-icon");
@@ -5460,7 +5652,7 @@ function apply(ctx) {
 			const row = makeEl("div", "dap-row");
 			// 行内工作区名胶囊（R-01-021/AC-10）：行尾耗时之前，仅紧凑档显示（CSS 门控）；
 			// 固定宽行尾使会话标题起点在各卡间对齐（东家反馈，T-185）。
-			row.append(makeEl("span", "dap-dot"), makeEl("span", "dap-title"), makeWorkspacePill(), makeEl("span", "dap-total-time"));
+			row.append(makeEl("span", "dap-dot"), makeEl("span", "dap-title"), makeEl("span", "dap-jobs-chip"), makeWorkspacePill(), makeEl("span", "dap-total-time"));
 			// 紧凑档确认入口（R-01-021/AC-02，C-105）：✓ 图标按钮常驻标题行最右（工作区名
 			// 胶囊之后），仅紧凑档显示，显隐由渲染层每帧赋值。
 			row.append(makeConfirmIconButton());
@@ -5984,15 +6176,6 @@ function apply(ctx) {
 		if (elapsed.textContent !== elapsedText) elapsed.textContent = elapsedText;
 	}
 
-	/** jobs-only 呈现判定（R-01-023/AC-01、AC-11）：liveJobs 非空且自身回合不在跑——
-	 *  呈现冻结（进度行隐藏、数量注闪烁、时间线圆点停闪）。事件帧（renderCardInto）
-	 *  与 1Hz 时钟帧（tickEntryClock）共用同一谓词，取反语义（selfRunning !== true）
-	 *  单点承载，防止两处漂移。core 的 runningClockWanted 有同语义判定但形状与
-	 *  锚定测试不同，不跨层合并。 */
-	function isJobsOnlyEntry(entry) {
-		return Array.isArray(entry.liveJobs) && entry.liveJobs.length > 0 && entry.selfRunning !== true;
-	}
-
 	/** 进度行写入（运行卡与子代理卡共用，R-01-009/AC-06、AC-14）：百分比与填充宽度，
 	 *  未变化跳过 DOM 写。百分比同样写前比对——1Hz 时钟帧（T-189）复用本函数补写，
 	 *  同值写入会替换文本节点并触发无谓的 characterData 变更（background-jobs 静默
@@ -6088,16 +6271,34 @@ function apply(ctx) {
 	/** 后台任务状态的两字中文短语（R-01-023 呈现）：与原生 ui-jobs 状态词同口径。 */
 	const JOB_STATUS_LABELS = { running: "运行中", stopping: "停止中", completed: "已完成", killed: "已终止", failed: "失败" };
 
-	/** 后台任务数量注（R-01-023/AC-01、AC-11）：母卡标题行内 `后台 ×N` 小注；任务本体以 job
-	 *  子卡呈现（R-01-023），本注仅承载数量语义。无 liveJobs 时隐藏节点。闪烁门控
-	 *  （R-01-023/AC-11）：三态由 core 纯函数 jobsChipState 单点判定，闪烁态写
-	 *  data-jobs-only 属性，CSS 动画承载呈现、不引入 JS 周期性工作（R-01-025/AC-08）。 */
+	/** 后台任务数量注与闪烁门控（R-01-023/AC-01、AC-11）：标题行内 `后台 ×N` 小注；任务本体
+	 *  以 job 子卡呈现（R-01-023），本注只承载数量语义，无 liveJobs 时隐藏节点。闪烁三态
+	 *  由 core 纯函数 jobsChipState 单点判定，闪烁态写卡根 data-jobs-blink 属性，CSS 动画
+	 *  承载呈现、不引入 JS 周期性工作（R-01-025/AC-08）。
+	 *  陈旧骨架补建（C-043 热装惯例）：热装新版本后既有等待/历史卡骨架没有数量注节点，
+	 *  就地插入标题行，避免必须重建骨架才出现标注。 */
 	function renderJobsChip(el, entry) {
-		const chip = el.querySelector(".dap-jobs-chip");
-		if (chip === null) return;
-		const { text, hidden, blinking } = jobsChipState(entry);
+		let chip = el.querySelector(".dap-jobs-chip");
+		if (chip === null) {
+			const row = el.querySelector(".dap-row");
+			if (row === null) return;
+			chip = makeEl("span", "dap-jobs-chip");
+			const pill = row.querySelector(".dap-workspace");
+			if (pill !== null) pill.insertAdjacentElement("beforebegin", chip);
+			else row.append(chip);
+		}
+		const { text, hidden } = jobsChipState(entry);
 		if (chip.textContent !== text) chip.textContent = text;
 		if (chip.hidden !== hidden) chip.hidden = hidden;
+	}
+
+	/** 数量注与闪烁门控单点写入（R-01-023/AC-01、AC-11）：运行、等待与最近历史三类卡片共用，
+	 *  避免各分支各写一遍。闪烁态取 jobsChipState 的判定结果写入卡根 data-jobs-blink，CSS
+	 *  据卡根门控数量注脉冲与圆点停闪；按变化写入避免每帧 DOM 属性写。 */
+	function applyJobsChip(el, entry) {
+		renderJobsChip(el, entry);
+		const blink = String(jobsChipState(entry).blinking);
+		if (el.dataset.jobsBlink !== blink) el.dataset.jobsBlink = blink;
 	}
 
 	/** 后台任务子卡渲染（R-01-023/AC-01、AC-05）：状态点着色、标题与随时钟推进的
@@ -6255,24 +6456,15 @@ function apply(ctx) {
 		}
 
 		if (entry.kind === "running") {
-			// 仅在跑后台任务（R-01-023/AC-01）：呈现冻结——隐藏进度行（进度/条纹为回合运行
-			// 语义，不冒充回合执行），时间线保留最后已知状态；任务本体以 job 子卡呈现。
-			const jobsOnly = isJobsOnlyEntry(entry);
-			// jobs-only 门控属性上移卡根（R-01-023/AC-11）：数量注闪烁与时间线圆点/标题点
-			// 停闪共用同一卡根状态，按变化写入避免每帧 DOM 属性写。
-			const jobsOnlyAttr = String(jobsOnly);
-			if (el.dataset.jobsOnly !== jobsOnlyAttr) el.dataset.jobsOnly = jobsOnlyAttr;
-			renderJobsChip(el, entry);
+			// 在跑后台任务（R-01-023/AC-02）：运行呈现由回合状态决定，任务只作数量标注；
+			// 运行卡数量注恒不闪（闪烁只覆盖等待态卡片，AC-11）。
+			applyJobsChip(el, entry);
 			const progressRow = el.querySelector(".dap-progress");
 			// 档位资源纪律（R-01-025/AC-05）：进度行在中间/紧凑档被 CSS 隐藏，不写入；
 			// 切回完整档后随档位签名重渲染恢复。
 			if (progressRow !== null && densityLevel === "full") {
-				if (jobsOnly) {
-					if (!progressRow.hidden) progressRow.hidden = true;
-				} else {
-					renderProgressRow(el, entry.progress);
-					if (progressRow.hidden) progressRow.hidden = false;
-				}
+				renderProgressRow(el, entry.progress);
+				if (progressRow.hidden) progressRow.hidden = false;
 			}
 			const traceContainer = el.querySelector(".dap-trace");
 			// 档位资源纪律（R-01-025/AC-05）：紧凑档不构建被隐藏的时间线内容；
@@ -6324,11 +6516,16 @@ function apply(ctx) {
 					restoreTextField(text, previews[i]);
 				}
 			}
+			// 在跑后台任务标注（R-01-023/AC-01）：最近历史卡同样承载数量注（不闪，AC-11）。
+			applyJobsChip(el, entry);
 			// 档位资源纪律（R-01-025/AC-05）：最近卡统计行在中间/紧凑档不写入。
 			if (densityLevel === "full") renderTokenStats(el, entry);
 		}
 
 		if (entry.kind === "awaiting") {
+			// 在跑后台任务标注（R-01-023/AC-01、AC-11）：等待态卡片照常标注数量；非阻塞
+			// 等待（回合已结束）门控闪烁，阻塞等待与无任务不闪。
+			applyJobsChip(el, entry);
 			const traceContainer = el.querySelector(".dap-trace");
 			// 档位资源纪律（R-01-025/AC-05）：紧凑档不构建被隐藏的时间线内容；
 			// 中间档 lastOnly 单行语义不变（R-01-021/AC-08）。
@@ -6562,7 +6759,7 @@ function apply(ctx) {
 		}
 		if (entry.kind === "running" || entry.kind === "subagent") {
 			const anchor = progressAnchorById.get(entry.id);
-			// 锚点空 = 呈现冻结态（jobs-only 母卡 / 暂停等待子代理）：与事件帧富化分支
+			// 锚点空 = 无推进锚点（委托周期未起算或暂停等待子代理）：与事件帧富化分支
 			// 同判定口径，本帧不补写（进度行/统计行保持事件帧形态）。
 			if (!Number.isFinite(anchor?.anchor)) return;
 			const elapsedMs = Math.max(0, now - anchor.anchor);
@@ -6574,9 +6771,7 @@ function apply(ctx) {
 			const rec = cardsById.get(entry.id);
 			if (rec === undefined) return;
 			renderTokenStats(rec.el, entry);
-			// jobs-only 母卡进度行隐藏（呈现冻结，R-01-023/AC-01）：共享谓词判定，不读
-			// DOM 属性。
-			if (!isJobsOnlyEntry(entry)) renderProgressRow(rec.el, entry.progress);
+			renderProgressRow(rec.el, entry.progress);
 			return;
 		}
 		if (entry.kind === "job") {
@@ -6807,7 +7002,7 @@ function apply(ctx) {
 
 	/** 渲染某一张卡片进指定列表容器（活动/历史通用）。index 是条目在卡片序列中的
 	 * 序号，offset 是容器内首个卡片前的非卡片子节点数（活动区有轨道层、历史区有段头）。 */
-	function renderCardIntoList(list, entry, reuseMap, index, offset, colorByWorkspace) {
+	function renderCardIntoList(list, entry, reuseMap, index, offset, colorByWorkspace, foreground) {
 		let rec = reuseMap.get(entry.id);
 		if (rec === undefined) {
 			const el = document.createElement("div");
@@ -6824,20 +7019,43 @@ function apply(ctx) {
 				if (typeof ctx.get("uiWorkspace")?.openSession !== "function") return;
 				lastActivatedId = sessionId;
 				// 新激活意图取代一切旧重试链，避免过期链条稍后把当前会话拽回旧目标；
-				// 收起抽屉的分支同样是最新意图，必须先取消挂起链条再 return。
+				// 其余分支同样是最新意图，必须先取消挂起链条再分流。
 				cancelStaleOpenRetries({ activatedId: sessionId });
-				// 二次激活当前会话卡片：移动断点抽屉打开时收起抽屉直达会话
-				//（R-01-008/AC-06），不发起会话切换。
+				const currentId = currentIdOf(getSnapshot(sessions, "list"));
+				const panelId = activePanelId();
+				const mobile = window.matchMedia(`(max-width: ${MOBILE_BREAKPOINT})`).matches;
+				// 二次激活当前会话卡片：移动断点抽屉打开且会话正在前台时收起抽屉直达会话
+				//（R-01-008/AC-06），不发起会话切换。全局面板在屏时该激活是「回到会话」的
+				// 真实意图，不得被收抽屉吞掉（R-01-006/AC-04）。
 				if (
 					shouldDismissDrawerOnActivation({
 						targetId: sessionId,
-						currentId: currentIdOf(getSnapshot(sessions, "list")),
-						mobile: window.matchMedia(`(max-width: ${MOBILE_BREAKPOINT})`).matches,
+						currentId,
+						mobile,
 						drawerOpen:
 							document.querySelector(`[${PANE_ATTR}]`)?.getAttribute("data-open") === "true",
+						panelId,
 					})
 				) {
 					togglePane(false);
+					return;
+				}
+				// 已在前台（选中且主区域显示会话视图）：桌面无操作，不重复发起导航与重试链。
+				if (isSessionDisplayed({ targetId: sessionId, currentId, panelId })) {
+					cancelOpenRetry(sessionId);
+					return;
+				}
+				// 选中但全局面板在屏（R-01-006/AC-04，C-115）：宿主 openSession 的 reveal 语义
+				// 在同一同步调用内 selectPanel(null) 关闭面板并显示会话，选中未变，无需到达
+				// 重试链；移动端抽屉打开时同时收起，使「回到会话」直达对话。
+				if (panelId !== null && currentId !== null && String(sessionId) === String(currentId)) {
+					// 宿主 reveal 与 selection 同提交周期聚焦 composer：移动端先武装抑制窗，
+					// 否则从面板返回会话会直接弹出软键盘（与 attemptOpen 首发同窗宽）。
+					if (mobile) suppressComposerAutofocus(document, setTimeout, 1200);
+					if (!openSession(ctx.get("uiWorkspace"), openTargetFor(sessionId)))
+						console.warn("[dsh-activity-pane] 全局面板返回导航未受理");
+					if (mobile && document.querySelector(`[${PANE_ATTR}]`)?.getAttribute("data-open") === "true")
+						togglePane(false);
 					return;
 				}
 				attemptOpen(sessionId, 0);
@@ -6861,7 +7079,10 @@ function apply(ctx) {
 			rec.kind = entry.kind;
 		}
 		rec.el.style.marginLeft = `${(entry.depth ?? 0) * INDENT_PX}px`;
+		// 选中态与在屏态分离（R-01-006/AC-03、AC-06，C-115）：data-current 只表示宿主选中，
+		// data-foreground 表示该会话的对话正在主区域显示——后者驱动前台/后台态的亮度差异。
 		rec.el.toggleAttribute("data-current", entry.isCurrent);
+		rec.el.toggleAttribute("data-foreground", entry.isCurrent && foreground === true);
 		// 打开中提示（东家 2026-10-14 缺陷二「点过的卡一直在闪」）：属性改为渲染期
 		// 单向执法——只属于「此刻确有未收口重试链」的会话，其余一律摘除。
 		// 原先只在 attemptOpen（首次发起）与 cancelOpenRetry 两处挂摘，一旦重试链
@@ -7164,8 +7385,8 @@ function apply(ctx) {
 		const waitingStarts = waitingStartsMemo(busyById, busyVersion);
 		// 在跑后台任务（R-01-023，T-170）：dsh 0.2.0 起 jobsBySession 自列表快照移除，
 		// 改由 jobs 服务的 state.rows（Record<sessionId, JobView[]>）注入
-		// buildEntries/buildRecent——liveJobs 非空的主会话保留活动区、归运行组并抑制
-		// 完成/错误提醒；roster 订阅经 syncJobsWatches 对列表全会话建立。
+		// buildEntries/buildRecent——在跑任务只作卡片数量标注（活动区与历史卡），不参与
+		// 活动归属与提醒判定；roster 订阅经 syncJobsWatches 对列表全会话建立。
 		// currentId 单点（T-183/T-186）：覆盖层不改 retainedBy，覆盖前后 currentId 同值——
 		// 对原始快照算一次，经 options.currentId 注入 buildEntries/buildRecent（两函数
 		// 内部的 currentIdOf O(名册) 重扫/帧随位置参数收敛一并消除；TODO 既有登记同窗完成）。
@@ -7175,7 +7396,7 @@ function apply(ctx) {
 		const builtActive = buildEntries({ snapshot, workspaceItems, detailsById: sessionDetailsById, completions: completeAcksById, delegatingIds, archivedIds: archivedSessionIds, waitingStarts, jobsBySession, currentId });
 		// 任务子卡档位门控（R-01-023/AC-10、R-01-025/AC-08，T-174）：中间/紧凑档不呈现
 		// 后台任务子卡——剔除 job 子条目后其随钟时长不再注入渲染签名；任务视图订阅
-		// （syncJobsWatches）与母会话 liveJobs（数量注、活动区保留、提醒抑制）不受影响。
+		// （syncJobsWatches）与母会话 liveJobs（数量注）不受影响。
 		const active = densityLevel === "full" ? builtActive : builtActive.filter((entry) => entry.kind !== "job");
 		// 「已完成」分区（新增功能）：完成提醒条目从活动区摘出，落到位于「最近历史」之上的
 		// 独立分区。分区只改变呈现分批——active 仍是 buildEntries 的完整派生结果，标题计数
@@ -7199,8 +7420,8 @@ function apply(ctx) {
 			active.filter((entry) => shouldSubscribeToSession(entry, snapshot?.byId ?? {})).map((entry) => entry.id),
 		);
 		// 运行卡时钟：需求判定收口在 core（runningClockWanted，R-01-025/AC-08，T-174）——
-		// 仅由在跑后台任务支撑运行呈现的母会话自身无逐秒推进分量，低档位不为其维持
-		// 逐秒时钟；开放回合会话、委托周期母会话与运行中子代理照常驱动（R-01-009/AC-14）。
+		// 在跑后台任务不产生运行呈现，等待态母卡自身无逐秒推进分量，低档位不为其维持
+		// 逐秒时钟；开放回合会话、委托周期母卡与运行中子代理照常驱动（R-01-009/AC-14）。
 		syncLiveness(runLikeIds, runningClockWanted(active, runLikeIds));
 		for (const entry of active) {
 			const liveRecord = livenessById.get(entry.id);
@@ -7478,6 +7699,9 @@ function apply(ctx) {
 
 	function render() {
 		installFrameObserver();
+		// 全局面板订阅每轮补订（R-01-006/AC-03、AC-05，C-115）：layout 服务可能晚注册
+		// 或被代际替换，缺订阅时当前卡的前台/后台态只能等下一次其它事件才刷新。
+		installPanelSubscription();
 		// 新增呈现配置每轮渲染前刷新一次：配置通道快照（若有）与 localStorage 记忆
 		// 合并成一份生效值，随后的停靠面切换与最近历史分支都读它。
 		refreshPaneOptions();
@@ -7552,7 +7776,7 @@ function apply(ctx) {
 			if (badgeModalOpen) renderBadgeModal();
 			return;
 		}
-		applyLayout();
+		applyLayout(pane, toggle);
 		const activeList = pane.querySelector(`.${LIST_CLASS}`);
 		const recentSection = pane.querySelector(`.${RECENT_CLASS}`);
 		const doneSection = pane.querySelector(`.${DONE_CLASS}`);
@@ -7589,6 +7813,10 @@ function apply(ctx) {
 				entry.jobsAgeSec = Math.floor(Date.now() / 1000);
 			}
 		}
+		// 全局面板在屏与否参与签名（R-01-006/AC-03、AC-05，C-115）：面板切换不改其它
+		// 签名分量，不并入则当前卡的前台/后台态不会随页面切换刷新。
+		const panelId = activePanelId();
+		const foreground = panelId === null;
 		// 新增功能二/三的开关与折叠态也必须参与去重：这两个字段由段头点击直接翻转
 		// （不经数据变化），不含它们时点击会被下方「签名未变」短路，收起/展开不生效。
 		// 恒计入折叠态（不做「历史为空则忽略」的省略）——折叠标记是与数据无关的
@@ -7596,7 +7824,7 @@ function apply(ctx) {
 		const recentFoldedNow = paneOptions.recentCollapsible && paneOptions.recentCollapsed;
 		// 原有签名（列表状态、卡片签名、脉冲面、历史时间文案、状态年龄、显示档位）
 		// 逐字不动；新增呈现配置另起一路去重键，两者都未变才跳过本轮渲染。
-		const sig = JSON.stringify([listState, cardSignature(visibleEntries), pulseSurface, recentTimeSignature, awaitAgeSignature, densityLevel]);
+		const sig = JSON.stringify([listState, cardSignature(visibleEntries), pulseSurface, recentTimeSignature, awaitAgeSignature, densityLevel, panelId]);
 		// 新增呈现配置与「已完成」分区的未读集合另起一路去重键：都不经数据变化，
 		// 不含它们时点击已读 / 段头折叠会被「签名未变」短路。
 		const unreadDoneSig = done.map((entry) => `${entry.id}:${entry.unread === true ? 1 : 0}`).sort();
@@ -7670,7 +7898,7 @@ function apply(ctx) {
 		const aliveActive = new Set();
 		for (const [index, entry] of activeRest.entries()) {
 			try {
-				renderCardIntoList(activeList, entry, cardsById, index, 1, colorByWorkspace);
+				renderCardIntoList(activeList, entry, cardsById, index, 1, colorByWorkspace, foreground);
 			} catch (error) {
 				renderOk = false;
 				logCardRenderError(entry.id, error);
@@ -7688,7 +7916,7 @@ function apply(ctx) {
 		const aliveDone = new Set();
 		for (const [index, entry] of done.entries()) {
 			try {
-				const rec = renderCardIntoList(doneSection, entry, doneCardsById, index, 1, colorByWorkspace);
+				const rec = renderCardIntoList(doneSection, entry, doneCardsById, index, 1, colorByWorkspace, foreground);
 				// 历史区同源用法：拿到复用记录以就地调整呈现（此处暂不需要额外写入，
 				// 保留绑定形态与历史区一致，便于后续按条目追加）。
 				void rec;
@@ -7739,7 +7967,7 @@ function apply(ctx) {
 		// 历史区容器首个子节点是段头（.dap-recent-head），卡片从 offset 1 开始。
 		for (const [index, entry] of recent.entries()) {
 			try {
-				const rec = renderCardIntoList(recentSection, entry, recentCardsById, index, 1, colorByWorkspace);
+				renderCardIntoList(recentSection, entry, recentCardsById, index, 1, colorByWorkspace, foreground);
 				if (rec?.el !== undefined) rec.el.hidden = recentFolded;
 			} catch (error) {
 				renderOk = false;
@@ -8047,7 +8275,9 @@ function apply(ctx) {
 			ancestorObservers.push(observer);
 		}
 
-		// 只观察 center 的直接子节点，捕获 seat/pane 重挂载，不观察 pane 子树。
+		// 观察 center 的直接子节点（seat/pane 重挂载）；不观察 pane 子树。全局面板
+		// 切换由槽座子树的 entry 替换唤醒，不再依赖宿主标记做显隐判断
+		// （R-01-007/AC-03，C-114）。
 		centerObserver = new MutationObserver(() => {
 			const nextSeat = document.querySelector(CONVERSATION_SELECTOR);
 			if (nextSeat?.parentElement !== center) {
@@ -8101,6 +8331,7 @@ function apply(ctx) {
 	const onResize = () => queueSync();
 	desktopQuery.addEventListener("change", onResize);
 
+	installPanelSubscription();
 	installServiceSubscriptions();
 	// 可选接线：宿主设置通道（三项新增配置的第一优先来源）与宿主右侧栏 tab
 	// （面板位置=right 的呈现载体）。两者都不进 inject，缺席即整段跳过；
@@ -8138,6 +8369,8 @@ function apply(ctx) {
 		sessionUnsubscribe?.();
 		workspaceUnsubscribe?.();
 		pendingUnsubscribe?.();
+		panelUnsubscribe?.();
+		layoutService = null;
 		acksSource?.close();
 		acksSource = null;
 		busySource?.close();
@@ -8261,13 +8494,8 @@ function apply(ctx) {
 		const seat = document.querySelector(CONVERSATION_SELECTOR);
 		if (seat !== null && seat.parentElement !== null) {
 			const center = seat.parentElement;
-			center.style.flexDirection = "";
-			center.style.alignItems = "";
-			const flex = conversationFlexItem(center);
-			if (flex !== null) {
-				flex.style.flex = "";
-				flex.style.minWidth = "";
-			}
+			resetCenterColumn(center);
+			resetContentFlex(mainContentFlexItem(center, seat));
 		}
 		toggle.remove();
 		document.querySelector(`[${PANE_ATTR}]`)?.remove();
