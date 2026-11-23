@@ -8271,7 +8271,11 @@ function apply(ctx) {
 	 *  隐藏路径（R-01-007/AC-03、AC-05，C-114）。 */
 	function ensurePaneVisible(pane, toggle) {
 		let changed = false;
+		// 释放路径（窗格被摘除、停用收口）调用本函数时不传元素：必须跳过缺省项，
+		// 否则读 undefined.style 抛 TypeError，render 每轮中断、角标随之停摆
+		// （2026-11-23 停用态回归根因，上游 0.22 的 applyLayout 释放分支假定元素恒在）。
 		for (const el of [pane, toggle]) {
+			if (el === null || el === undefined) continue;
 			if (el.style.display !== "") {
 				el.style.display = "";
 				changed = true;

@@ -4772,6 +4772,10 @@ assert.ok(
 	"按宿主全局面板标记自动收起窗格的路径完全移除，显隐不再由代码判定（R-01-007/AC-05，T-197）",
 );
 assert.ok(
+	bundle.includes("if (el === null || el === undefined) continue;"),
+	"停用态释放路径不传窗格元素：可见性单点须跳过缺省项，不得对 undefined 读写 style（R-01-007/AC-03、AC-05，2026-11-23 回归）",
+);
+assert.ok(
 	bundle.includes('e2eParams.get("dap-e2e-resume-reconnect-ms")') && bundle.includes("requestedResumeReconnectRaw !== null") && bundle.includes("RESUME_RECONNECT_MIN_HIDDEN_MS") && bundle.includes("RESUME_RECONNECT_DEDUPE_MS"),
 	"回前台重建阈值与同沿去重经具名常量承载、阈值可经 e2e seam 覆盖且缺参不构成覆盖（R-01-001/AC-03）",
 );
