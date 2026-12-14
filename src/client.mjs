@@ -93,6 +93,9 @@ const RECENT_HIDDEN_STORAGE_KEY = "dsh-activity-pane:recent-hidden";
 const RECENT_COLLAPSIBLE_STORAGE_KEY = "dsh-activity-pane:recent-collapsible";
 /** 最近历史折叠态的 localStorage 持久化键（仅折叠能力开启时读写）。 */
 const RECENT_COLLAPSED_STORAGE_KEY = "dsh-activity-pane:recent-collapsed";
+/** 「交互提醒自动弹出」配置的 localStorage 持久化键（缺省开启）：需要交互的会话
+ *  阻塞等待满 INTERACTION_PROMPT_DELAY_MS 仍无人应答时，自动浮出提醒浮层。 */
+const INTERACTION_PROMPT_STORAGE_KEY = "dsh-activity-pane:interaction-prompt";
 /** 宿主右侧栏 tab 的注册 id 与 kind：同 id 二次注册会抛错，故取全局唯一常量。 */
 const RIGHT_TAB_ID = "dsh-activity-pane";
 /** 插件页「本包配置」槽：宿主按包名派发（插件包详情页派发该槽时以包名作 key），
@@ -110,6 +113,9 @@ const DONE_READ_STORAGE_KEY = "dsh-activity-pane:done-read";
 const BADGE_HIT_MS = 3300;
 /** 「需要交互」新增的强调时长（CSS dap-badge-hop-alert 0.65s × 4 拍）：与 BADGE_HIT_MS 同口径。 */
 const BADGE_ALERT_HIT_MS = 2900;
+/** 交互提醒浮层的触发阈值（ms）：阻塞等待超过该时长仍无人应答即自动浮出（东家
+ *  2026-11-26 需求）；浮层同一批只自动弹一次，关掉后直到会话集合变化才再提醒。 */
+const INTERACTION_PROMPT_DELAY_MS = 30_000;
 /** 迁移后焦点让位定位的有效期（ms）：窗内每次渲染都把焦点卡滚回视口，
  *  覆盖异步详情到达引起的卡片高度变化；超窗即止，不无界追随。 */
 const FOCUS_HANDOFF_MS = 800;
@@ -137,6 +143,8 @@ const PANE_OPTION_DEFAULTS = Object.freeze({
 	paneEnabled: true,
 	recentHidden: false,
 	recentCollapsible: true,
+	// 交互提醒浮层：需要交互满 30 秒无人应答时自动浮出（东家 2026-11-26 需求）。
+	interactionPrompt: true,
 });
 
 
@@ -425,6 +433,73 @@ const CSS = `
   opacity: 0; transition: opacity 0.12s ease-out;
 }
 .dap-modal-item:hover .dap-modal-item-go, .dap-modal-item:focus-visible .dap-modal-item-go { opacity: 1; }
+/* ---- 交互提醒浮层（东家 2026-11-26）：需要交互满 30 秒无人应答时自动浮出 ----
+   与角标弹窗刻意分开做：无遮罩、不抢焦点、不拦键盘，只贴在侧栏角标旁，列出
+   「需要交互」的会话、等待时长与会话正在等的问题（最多 3 条）。同一批只自动
+   弹一次；关掉后直到会话集合变化才再提醒。 */
+.dap-inprompt {
+  position: fixed;
+  z-index: 2147483000;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  max-height: min(62vh, 460px);
+  padding: 12px 12px 10px;
+  border: 1px solid var(--dsw-alias-border-l2, color-mix(in srgb, currentColor 16%, transparent));
+  border-radius: 12px;
+  background: var(--dsw-alias-bg-layer-2, #ffffff);
+  color: var(--dsw-alias-label-primary, #0f1115);
+  box-shadow: var(--dsw-alias-bg-mask-drop, 0 18px 48px rgba(0, 0, 0, 0.28));
+  animation: dap-modal-rise 0.16s cubic-bezier(0.2, 0.8, 0.3, 1);
+}
+.dap-inprompt[hidden] { display: none; }
+@media (prefers-reduced-motion: reduce) { .dap-inprompt { animation: none; } }
+.dap-inprompt-head { display: flex; align-items: center; gap: 8px; }
+.dap-inprompt-head-title { flex: 1; font-size: 13px; font-weight: 700; letter-spacing: 0.02em; }
+.dap-inprompt-count {
+  min-width: 18px; height: 16px; padding: 0 5px;
+  border-radius: 8px;
+  display: inline-flex; align-items: center; justify-content: center;
+  font-size: 10px; font-weight: 700; line-height: 1;
+  color: #b8831a;
+  background: color-mix(in srgb, currentColor 12%, transparent);
+}
+.dap-inprompt-close {
+  display: flex; align-items: center; justify-content: center;
+  width: 24px; height: 24px; padding: 0;
+  border: 0; border-radius: 8px;
+  background: none; color: inherit; cursor: pointer;
+  transition: background-color 0.12s ease-out;
+}
+.dap-inprompt-close:hover, .dap-inprompt-close:focus-visible { background: var(--dsw-alias-interactive-bg-hover, color-mix(in srgb, currentColor 10%, transparent)); }
+.dap-inprompt-body { display: flex; flex-direction: column; gap: 6px; overflow: auto; }
+.dap-inprompt-item {
+  display: flex; flex-direction: column; gap: 4px;
+  padding: 8px 10px;
+  border: 1px solid var(--dsw-alias-border-l2, color-mix(in srgb, currentColor 12%, transparent));
+  border-radius: 8px;
+  background: color-mix(in srgb, currentColor 3%, transparent);
+}
+.dap-inprompt-item-head { display: flex; align-items: center; gap: 7px; min-width: 0; }
+.dap-inprompt-dot { flex: none; width: 7px; height: 7px; border-radius: 50%; background: #d8a12a; box-shadow: 0 0 6px color-mix(in srgb, #d8a12a 70%, transparent); }
+.dap-inprompt-title { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 12px; font-weight: 600; }
+.dap-inprompt-meta { flex: none; font-size: 11px; color: var(--dsw-alias-label-tertiary, color-mix(in srgb, currentColor 48%, transparent)); }
+.dap-inprompt-meta[hidden] { display: none; }
+.dap-inprompt-go {
+  flex: none; margin-left: auto; padding: 2px 8px;
+  border: 1px solid var(--dsw-alias-border-l2, color-mix(in srgb, currentColor 18%, transparent));
+  border-radius: 999px; background: none; color: inherit;
+  font: inherit; font-size: 11px; cursor: pointer;
+  transition: background-color 0.12s ease-out;
+}
+.dap-inprompt-go:hover, .dap-inprompt-go:focus-visible { background: var(--dsw-alias-interactive-bg-hover, color-mix(in srgb, currentColor 8%, transparent)); }
+.dap-inprompt-note { font-size: 11px; line-height: 1.5; color: var(--dsw-alias-label-secondary, color-mix(in srgb, currentColor 58%, transparent)); }
+.dap-inprompt-note[hidden] { display: none; }
+.dap-inprompt-list { margin: 0; padding-left: 16px; font-size: 12px; line-height: 1.55; }
+.dap-inprompt-list[hidden] { display: none; }
+.dap-inprompt-more { list-style: none; margin-left: -12px; color: var(--dsw-alias-label-tertiary, color-mix(in srgb, currentColor 48%, transparent)); }
+.dap-inprompt-foot { font-size: 11px; line-height: 1.5; color: var(--dsw-alias-label-tertiary, color-mix(in srgb, currentColor 44%, transparent)); }
+
 /* ---- 「已完成」分区（位于「最近历史」之上，与活动区/历史区同构）---- */
 [data-dsh-activity-pane] .dap-done {
   flex: none;
@@ -2287,6 +2362,7 @@ function apply(ctx) {
 		paneEnabled: readStoredBool(PANE_ENABLED_STORAGE_KEY, PANE_OPTION_DEFAULTS.paneEnabled),
 		recentHidden: readStoredBool(RECENT_HIDDEN_STORAGE_KEY, PANE_OPTION_DEFAULTS.recentHidden),
 		recentCollapsible: readStoredBool(RECENT_COLLAPSIBLE_STORAGE_KEY, PANE_OPTION_DEFAULTS.recentCollapsible),
+		interactionPrompt: readStoredBool(INTERACTION_PROMPT_STORAGE_KEY, PANE_OPTION_DEFAULTS.interactionPrompt),
 		recentCollapsed: readStoredBool(RECENT_COLLAPSED_STORAGE_KEY, false),
 	};
 	let rightTabDisposer = null;
@@ -2460,6 +2536,9 @@ function apply(ctx) {
 		if (key === "recentHidden") {
 			return readStoredBool(RECENT_HIDDEN_STORAGE_KEY, PANE_OPTION_DEFAULTS.recentHidden);
 		}
+		if (key === "interactionPrompt") {
+			return readStoredBool(INTERACTION_PROMPT_STORAGE_KEY, PANE_OPTION_DEFAULTS.interactionPrompt);
+		}
 		return readStoredBool(RECENT_COLLAPSIBLE_STORAGE_KEY, PANE_OPTION_DEFAULTS.recentCollapsible);
 	}
 
@@ -2470,6 +2549,7 @@ function apply(ctx) {
 			paneEnabled: effectivePaneOption("paneEnabled"),
 			recentHidden: effectivePaneOption("recentHidden"),
 			recentCollapsible: effectivePaneOption("recentCollapsible"),
+			interactionPrompt: effectivePaneOption("interactionPrompt"),
 			recentCollapsed: readStoredBool(RECENT_COLLAPSED_STORAGE_KEY, false),
 		};
 	}
@@ -2809,6 +2889,10 @@ function apply(ctx) {
 		const completedUnread = groups.completed.filter((entry) => entry.unread === true).length;
 		const next = { running: groups.running.length, interaction: groups.interaction.length, completed: groups.completed.length, completedUnread };
 		badgeEntries = { running: groups.running, interaction: groups.interaction, completed: groups.completed };
+		// 交互提醒浮层（东家 2026-11-26）：挂在签名去重之前——「等待满 30 秒」本身不改变
+		// 计数签名，放在去重之后永远不会触发。这里每轮渲染都会走到（1 秒时钟 / 推送）。
+		maybeAutoOpenInteractionPrompt(badgeEntries.interaction, Date.now());
+		if (interactionPromptOpen) renderInteractionPrompt();
 		// 完成提醒条目同时进 doneEntriesById（R-01-026/AC-12）：弹窗/角标点击也要能把
 		// 已读游标推进到条目进入时刻，而这条路径不经过窗格渲染循环——窗格被关闭、宿主
 		// 布局缺失时仍然成立。同一对象重复登记（窗格路径也写同一 map）是幂等的。
@@ -2966,6 +3050,214 @@ function apply(ctx) {
 		lastActivatedId = sessionId;
 		cancelStaleOpenRetries({ activatedId: sessionId });
 		attemptOpen(sessionId, 0);
+	}
+
+	// ---- 交互提醒浮层（东家 2026-11-26：需要交互超 30 秒无人应答自动弹出）----
+	/** 浮层根元素：惰性创建后常驻，关闭只隐藏（复用节点，避免反复建树）。
+	 *  与角标弹窗刻意分开做：没有遮罩、不抢焦点、不拦键盘——用户可能正在别处输入。 */
+	let interactionPromptEl = null;
+	/** 浮层是否在屏。 */
+	let interactionPromptOpen = false;
+	/** 已自动提醒过的批次签名（未回答交互会话 id 的稳定排序串）：同一批只自动弹一次。 */
+	let interactionPromptBatch = "";
+	/** 浮层条目节点复用表：sessionId → 复用单元（只改文案与顺序，不重建行）。 */
+	const interactionPromptItems = new Map();
+
+	/** 浮层条目行（复用单元）：状态点 + 标题 + 元信息 + 「去回复」 + 等待说明 + 提问列表。
+	 *  @returns {{ el: HTMLElement, title: HTMLElement, meta: HTMLElement, note: HTMLElement, list: HTMLElement, go: HTMLButtonElement }} */
+	function makeInteractionPromptItem() {
+		const item = makeEl("div", "dap-inprompt-item");
+		const head = makeEl("div", "dap-inprompt-item-head");
+		head.append(makeEl("span", "dap-inprompt-dot"));
+		const title = makeEl("span", "dap-inprompt-title");
+		const meta = makeEl("span", "dap-inprompt-meta");
+		const go = document.createElement("button");
+		go.type = "button";
+		go.className = "dap-inprompt-go";
+		go.textContent = "去回复";
+		head.append(title, meta, go);
+		const note = makeEl("div", "dap-inprompt-note");
+		const list = makeEl("ol", "dap-inprompt-list");
+		item.append(head, note, list);
+		return { el: item, title, meta, note, list, go, listSig: "" };
+	}
+
+	/** 惰性创建浮层骨架：标题行（标题 + 计数 + 稍后处理）+ 条目容器 + 底部说明。
+	 *  节点全部一次建成并常驻，条目行按会话 id 复用——自动浮出时不做整表重建。 */
+	function ensureInteractionPrompt() {
+		if (interactionPromptEl !== null && interactionPromptEl.isConnected) return interactionPromptEl;
+		const root = makeEl("section", "dap-inprompt");
+		root.hidden = true;
+		// 读屏通道：自动出现时只播报「有会话在等你回复」，不打断当前输入（不抢焦点）。
+		root.setAttribute("role", "status");
+		root.setAttribute("aria-live", "polite");
+		root.setAttribute("aria-label", "需要交互的会话");
+		const head = makeEl("div", "dap-inprompt-head");
+		const title = makeEl("div", "dap-inprompt-head-title");
+		title.textContent = "需要你回复";
+		const count = makeEl("span", "dap-inprompt-count");
+		const close = document.createElement("button");
+		close.type = "button";
+		close.className = "dap-inprompt-close";
+		close.setAttribute("aria-label", "稍后处理");
+		close.title = "稍后处理";
+		close.append(createCloseIcon());
+		close.addEventListener("click", () => closeInteractionPrompt());
+		head.append(title, count, close);
+		const body = makeEl("div", "dap-inprompt-body");
+		const foot = makeEl("div", "dap-inprompt-foot");
+		foot.textContent = "在会话里回复后，这里会自动收起。";
+		root.append(head, body, foot);
+		document.body.append(root);
+		interactionPromptEl = root;
+		window.addEventListener("resize", onInteractionPromptResize);
+		return root;
+	}
+
+	/** 浮层定位（东家 2026-11-26 三轮调整后的终态）：固定在**中间会话区左上角**、
+	 *  标题页签栏正下方——取会话滚动区的左/上边界内缩 16/12px 作起点，避开页签栏与
+	 *  标题行。会话滚动区不可得时回落到左栏角标行右侧，两者都不可得时落视口左上。
+	 *  尺寸与坐标写内联样式（位置随窗口变化，静态 CSS 无法表达）。 */
+	function positionInteractionPrompt() {
+		const root = interactionPromptEl;
+		if (root === null) return;
+		const width = Math.min(340, Math.max(240, window.innerWidth - 24));
+		const measure = (selector) => {
+			const el = document.querySelector(selector);
+			return el !== null && typeof el.getBoundingClientRect === "function" ? el.getBoundingClientRect() : null;
+		};
+		const centerRect = measure("[data-conversation-scroll]");
+		const glyphRect = measure(".dap-badge-glyph");
+		let left = 16;
+		let top = 16;
+		if (centerRect !== null && centerRect.width > 0) {
+			// 中间区域左上方：左缘对齐会话内容区并内缩，顶端落在页签栏（标题 tab）之下。
+			left = centerRect.left + 16;
+			top = centerRect.top + 12;
+		} else if (glyphRect !== null && glyphRect.width > 0) {
+			// 回落：贴左栏角标行右侧（角标行与浮层同高起步），保持不压住入口行。
+			left = glyphRect.right + 10;
+			top = glyphRect.top - 12;
+		}
+		const clampedLeft = Math.max(12, Math.min(left, window.innerWidth - width - 12));
+		const clampedTop = Math.max(12, Math.min(top, window.innerHeight - 160));
+		root.style.width = width + "px";
+		root.style.left = Math.round(clampedLeft) + "px";
+		root.style.top = Math.round(clampedTop) + "px";
+		// 由 bottom 锚定改为 top 锚定：显式清掉 bottom 的内联值，避免两套锚点共同生效。
+		root.style.bottom = "auto";
+	}
+
+	function onInteractionPromptResize() {
+		if (interactionPromptOpen) positionInteractionPrompt();
+	}
+
+	/** 按当前快照渲染浮层内容：只列「需要交互」的条目，每条给出等待时长、等待说明与
+	 *  结构化提问预览（最多 3 条，超出提示去会话里看）。条目节点按 id 复用，先比再写。 */
+	function renderInteractionPrompt() {
+		const root = interactionPromptEl;
+		if (root === null) return;
+		const body = root.querySelector(".dap-inprompt-body");
+		const count = root.querySelector(".dap-inprompt-count");
+		if (body === null || count === null) return;
+		const entries = Array.isArray(badgeEntries.interaction) ? badgeEntries.interaction : [];
+		const countText = String(entries.length);
+		if (count.textContent !== countText) count.textContent = countText;
+		// 先回收本轮不再需要交互的条目，再按序就位（与角标弹窗同一纪律：不动未变化的行）。
+		const live = new Set(entries.map((entry) => String(entry.id)));
+		for (const [key, item] of interactionPromptItems) {
+			if (live.has(key)) continue;
+			item.el.remove();
+			interactionPromptItems.delete(key);
+		}
+		entries.forEach((entry, index) => {
+			const key = String(entry.id);
+			let item = interactionPromptItems.get(key);
+			if (item === undefined) {
+				item = makeInteractionPromptItem();
+				interactionPromptItems.set(key, item);
+				// 回调只绑一次，按 key 取当前快照里的会话 id：文案随后变化无需重绑。
+				item.go.addEventListener("click", () => {
+					closeInteractionPrompt();
+					openSessionFromBadge(key);
+				});
+			}
+			const titleText = entry.title ?? key;
+			if (item.title.textContent !== titleText) item.title.textContent = titleText;
+			// 元信息：工作区（有则显示）+ 已等待多久（阻塞等待自 stateAt 起算）。
+			const ws = typeof entry.workspaceTitle === "string" ? entry.workspaceTitle : "";
+			const age = typeof entry.awaitAge === "string" ? entry.awaitAge : "";
+			const metaText = [ws, age === "" ? "" : "等待 " + age].filter((part) => part !== "").join(" · ");
+			if (item.meta.textContent !== metaText) item.meta.textContent = metaText;
+			item.meta.hidden = metaText === "";
+			// 交互信息：阻塞等待的说明（等待回答/审批中）在上，结构化提问预览在下。
+			const noteText = typeof entry.pendingText === "string" ? entry.pendingText : "";
+			if (item.note.textContent !== noteText) item.note.textContent = noteText;
+			item.note.hidden = noteText === "";
+			const preview = entry.questionPreview ?? null;
+			const questions = preview !== null && Array.isArray(preview.items) ? preview.items : [];
+			const lines = questions.map((question) => (typeof question?.text === "string" ? question.text : "")).filter((text) => text !== "");
+			const omitted = preview !== null && preview.omitted === true;
+			const listSig = JSON.stringify([lines, omitted]);
+			if (item.listSig !== listSig) {
+				item.listSig = listSig;
+				const nodes = lines.map((text) => {
+					const line = document.createElement("li");
+					line.textContent = text;
+					return line;
+				});
+				if (omitted) {
+					const more = document.createElement("li");
+					more.className = "dap-inprompt-more";
+					more.textContent = "…还有更多问题，去会话里查看";
+					nodes.push(more);
+				}
+				item.list.replaceChildren(...nodes);
+			}
+			item.list.hidden = lines.length === 0 && !omitted;
+			const ref = body.children[index] ?? null;
+			if (ref !== item.el) body.insertBefore(item.el, ref);
+		});
+	}
+
+	function openInteractionPrompt() {
+		const root = ensureInteractionPrompt();
+		interactionPromptOpen = true;
+		renderInteractionPrompt();
+		positionInteractionPrompt();
+		root.hidden = false;
+	}
+
+	function closeInteractionPrompt() {
+		interactionPromptOpen = false;
+		if (interactionPromptEl !== null) interactionPromptEl.hidden = true;
+	}
+
+	/** 自动弹出判定（东家 2026-11-26）：三条同时成立才浮出——开关开启、存在阻塞等待已满
+	 *  INTERACTION_PROMPT_DELAY_MS 的交互条目、且这一批还没自动提醒过。批次签名取未回答
+	 *  交互会话 id 的稳定排序串：同一批只弹一次（用户关掉后不再骚扰），集合变化（新会话
+	 *  进来或旧的答完）才算新批次；全部答完即清空批次，下一批交互重新提醒。
+	 *  @param interactionEntries 本轮「需要交互」条目（syncBadgeSurface 的归类结果）
+	 *  @param now 本轮渲染时钟（毫秒） */
+	function maybeAutoOpenInteractionPrompt(interactionEntries, now) {
+		const entries = Array.isArray(interactionEntries) ? interactionEntries : [];
+		if (entries.length === 0) {
+			interactionPromptBatch = "";
+			if (interactionPromptOpen) closeInteractionPrompt();
+			return;
+		}
+		if (paneOptions.interactionPrompt !== true) return;
+		if (interactionPromptOpen) return;
+		const signature = entries.map((entry) => String(entry.id)).sort().join("|");
+		if (signature === interactionPromptBatch) return;
+		// 触发门槛：至少一条阻塞等待已满阈值（stateAt 不可得时视为不满足，宁可不弹）。
+		const ready = entries.some((entry) => {
+			const stateAt = Number(entry.stateAt);
+			return Number.isFinite(stateAt) && now - stateAt >= INTERACTION_PROMPT_DELAY_MS;
+		});
+		if (!ready) return;
+		interactionPromptBatch = signature;
+		openInteractionPrompt();
 	}
 
 	// ---- 三状态角标弹窗（东家 2026-10-14 反馈：点侧栏入口要弹窗打开，而不是切主面板）----
@@ -5205,6 +5497,13 @@ function apply(ctx) {
 				paneOptions = { ...paneOptions, recentCollapsible: next };
 				writeStoredBool(RECENT_COLLAPSIBLE_STORAGE_KEY, next);
 				writeHostConfig("recentCollapsible", next);
+			} else if (key === "interactionPrompt") {
+				const next = input.checked === true;
+				paneOptions = { ...paneOptions, interactionPrompt: next };
+				writeStoredBool(INTERACTION_PROMPT_STORAGE_KEY, next);
+				writeHostConfig("interactionPrompt", next);
+				// 关掉开关即收回正在显示的浮层，避免「已关闭却还挂着」。
+				if (!next) closeInteractionPrompt();
 			}
 			syncSettingsControls();
 			queueSync();
@@ -5469,6 +5768,7 @@ function apply(ctx) {
 						<label class="dap-settings-row"><input type="checkbox" data-setting="position" /><span>面板停靠到右侧</span></label>
 						<label class="dap-settings-row"><input type="checkbox" data-setting="recentHidden" /><span>隐藏历史区</span></label>
 						<label class="dap-settings-row"><input type="checkbox" data-setting="recentCollapsible" /><span>历史区可折叠</span></label>
+						<label class="dap-settings-row"><input type="checkbox" data-setting="interactionPrompt" /><span>交互提醒自动弹出</span></label>
 					</div>
 				</div>
 				<div class="dap-scroll">
@@ -8421,6 +8721,13 @@ function apply(ctx) {
 		badgeModalEl = null;
 		badgeModalGroups = null;
 		badgeModalReturnFocus = null;
+		// 交互提醒浮层回收：摘窗口监听并移除 DOM（条目复用单元一并丢弃）。
+		window.removeEventListener("resize", onInteractionPromptResize);
+		closeInteractionPrompt();
+		interactionPromptEl?.remove();
+		interactionPromptEl = null;
+		interactionPromptItems.clear();
+		interactionPromptBatch = "";
 		// 快捷切换器回收：摘热键与窗口监听、移除浮层 DOM 与复用单元——实现见
 		// src/quick-switch.mjs。
 		quickSwitch?.dispose();

@@ -49,6 +49,9 @@ export const inject = ['storageDomain', 'webServer', 'sessionQuery', 'connection
  *    - position：「面板位置」——'left' 停靠会话区左侧、'right' 呈现于宿主右侧栏；
  *    - recentHidden：「隐藏最近历史」——true 时不呈现历史区整段；
  *    - recentCollapsible：「最近历史可折叠」——true 时历史区段头成为折叠开关；
+ *    - interactionPrompt：「交互提醒自动弹出」——需要交互的会话阻塞等待满 30 秒仍无人
+ *      应答时自动浮出提醒浮层（东家 2026-11-26）；同一批只弹一次，关掉后直到会话集合
+ *      变化才再提醒。浮层无遮罩、不抢焦点；关掉即整段不自动浮出（角标与弹窗不受影响）；
  *    四项均为 .volatile()：改动只更新配置值、不重挂插件，浏览器半侧经 configForms
  *    订阅即时生效。
  *    默认值（东家 2026-10-14 反馈后确定）：position='left'、recentHidden=false 等价于
@@ -64,6 +67,7 @@ export const Config = schemastery.object({
 	position: schemastery.union(['left', 'right']).default('left').volatile().description('面板位置：左侧贴会话区，或停靠到宿主右侧栏。'),
 	recentHidden: schemastery.boolean().default(false).volatile().description('隐藏「最近历史」整段。'),
 	recentCollapsible: schemastery.boolean().default(true).volatile().description('「最近历史」可否折叠。'),
+	interactionPrompt: schemastery.boolean().default(true).volatile().description('需要交互满 30 秒无人应答时自动浮出提醒浮层。'),
 })
 
 const API_PATH = '/dsh-activity-pane/api'
