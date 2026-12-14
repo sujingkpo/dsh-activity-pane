@@ -12,7 +12,8 @@
 // Session 格式 V3——快照不再携带会话内容、connection.api 门面移除）+ `jobs` 服务的
 // 会话任务 roster（watchRows/state.rows，0.2.0 起 jobsBySession 自列表快照移除）+
 // `uiSession.sessionStatus` 统一状态面（running/pendingInteraction/completionUnread，
-// 0.2.0 取代 pendingInteractions）+ 运行中会话的原生订阅（retain 引用的 binding，
+// 0.2.0 取代 pendingInteractions；0.3.0 起该面为独立服务、注册名不变，经
+// sessionStatusService() 两条通道解析）+ 运行中会话的原生订阅（retain 引用的 binding，
 // 运行状态面与 eventSource 日志窗口）+ 可选 `modelDirectories` 目录 store 订阅
 // （模型选择实时更新），不依赖任何第三方插件数据路由，也不做状态轮询。
 //
@@ -33,6 +34,9 @@ const name = "dsh-activity-pane";
 // 子命名空间即可解析，无需再注入父面）。jobs/uiWorkspace：0.2.0 起后台任务
 // roster 与会话导航分别由 jobs 服务（dsh-api-job-controller client 半面）与
 // uiWorkspace.openSession（dsh-client-ui-workspace）承载。
+// dsh 0.3.0：uiSession.sessionStatus 由「uiSession 上的普通属性」变为独立服务
+// （同名点分注册），直接读属性会撞 cordis 的服务代理并抛 without inject；该面
+// 不进 inject（0.2.x 无此服务名，硬声明会让旧宿主整插件不加载），走软通道解析。
 const inject = ["sessions", "workspaces", "uiSession", "remote.session", "jobs", "uiWorkspace"];
 
 const CONVERSATION_SELECTOR = "#root [data-slot=\"main\"]";
@@ -2507,6 +2511,20 @@ function apply(ctx) {
 		try {
 			if (typeof ctx.get === "function") return ctx.get(name, false) ?? null;
 			return ctx.reflect?.get?.(name, false) ?? null;
+		} catch {
+			return null;
+		}
+	}
+
+	/** 统一会话状态面解析（dsh 0.3.0 起可移植）：0.3.0 把 sessionStatus 从 uiSession 上的
+	 *  普通属性提为独立服务（注册名仍是点分 `uiSession.sessionStatus`），旧写法
+	 *  `uiSession.sessionStatus` 会走到 cordis 的服务代理并按「未 inject」抛错；0.2.x 没有
+	 *  同名服务，仍取 uiSession 上的属性。两条通道都探，取先命中者。 */
+	function sessionStatusService() {
+		const nested = optionalService("uiSession.sessionStatus");
+		if (nested) return nested;
+		try {
+			return uiSession?.sessionStatus ?? null;
 		} catch {
 			return null;
 		}
@@ -5191,8 +5209,9 @@ function apply(ctx) {
 		try {
 			// dsh 0.2.0（T-170）：统一会话状态面 sessionStatus 取代 pendingInteractions
 			// （Map<sessionId, {running, pendingInteraction, completionUnread}>），
-			// 订阅其快照变化驱动等待卡重算（R-01-002/AC-03）。
-			pendingUnsubscribe = uiSession?.sessionStatus?.subscribe?.(queueSync) ?? null;
+			// 订阅其快照变化驱动等待卡重算（R-01-002/AC-03）。0.3.0 起该面为独立服务，
+			// 经 sessionStatusService() 取（见其注释）。
+			pendingUnsubscribe = sessionStatusService()?.subscribe?.(queueSync) ?? null;
 		} catch {
 			pendingUnsubscribe = null;
 		}
@@ -7669,7 +7688,7 @@ function apply(ctx) {
 		// 回填到行副本上、等待卡分类（awaiting/blocked/提问中）保持既有单一口径
 		// （R-01-002/AC-03）；覆盖层对象按（基快照, statusSnapshot）双引用短路 memo，
 		// 引用未变帧复用同一对象不换壳（构建与键选型依据见 core 的 createStatusOverlayMemo）。
-		const statusSnapshot = uiSession?.sessionStatus?.getSnapshot?.() ?? null;
+		const statusSnapshot = sessionStatusService()?.getSnapshot?.() ?? null;
 		snapshot = statusOverlayMemo(snapshot, statusSnapshot);
 		// 只消费上一轮追加请求；列表短暂 pending 时保留已展开页，ready 后继续从同一前缀呈现。
 		recentAppendQueued = false;
