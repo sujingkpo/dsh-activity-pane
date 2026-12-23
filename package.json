@@ -1,11 +1,11 @@
 {
-  "name": "dsh-activity-pane",
+  "name": "dsh-live-sessions",
   "version": "0.23.0",
   "packageManager": "pnpm@11.5.0",
   "engines": {
     "node": ">=20"
   },
-  "description": "DeepSeek Harness Web 活动会话总览窗格：将正在运行与等待用户行动的会话集中到一个可贴边、可滚动的左侧窗格",
+  "description": "dsh-live-sessions：DeepSeek Harness Web 侧栏插件，提供左侧「活动会话」入口与内嵌「正在执行」会话列表",
   "type": "module",
   "repository": {
     "type": "git",
@@ -35,19 +35,9 @@
     "build:client": "node scripts/build-client.mjs",
     "check": "node scripts/check.mjs && node scripts/host-reconcile.test.mjs",
     "test": "node scripts/check.mjs && node scripts/host-reconcile.test.mjs",
-    "test:e2e": "node e2e/run.mjs",
-    "test:e2e:known-good": "node e2e/run.mjs error-reminder completion-sync done-read-state badge-surfaces session-lifecycle",
     "dev:watch": "node scripts/watch.mjs",
-    "accept:manual": "node scripts/acceptance.mjs",
-    "perf:ab": "node scripts/perf-ab.mjs",
-    "lint:agentmap": "python3 tools/agentmap_lint.py --report",
-    "lint:test-impact": "python3 tools/test_impact_lint.py --self-test && python3 tools/test_impact_lint.py --report",
-    "lint": "pnpm lint:agentmap && pnpm lint:test-impact",
+    "perf": "node scripts/perf-check.mjs",
     "check:staged-client": "node scripts/check-staged-client.mjs"
-  },
-  "knownFailingE2e": {
-    "_comment": "基线既有的失败 spec，与本轮改动无关；跑全量时不计入回归判断",
-    "specs": ["auto-update", "background-jobs", "card-content", "loading-ready"]
   },
   "dsh": {
     "bundle": {
@@ -62,9 +52,10 @@
     "dsh",
     "dsh-plugin",
     "deepseek-harness",
-    "activity-overview",
-    "session-pane",
-    "multi-session"
+    "sidebar",
+    "live-sessions",
+    "activity-sessions",
+    "running-sessions"
   ],
   "license": "MIT",
   "devDependencies": {

@@ -1,4 +1,4 @@
-// dsh-activity-pane 源码 watch：src/*.mjs 或 build 脚本变化时自动重建
+// dsh-live-sessions 源码 watch：src/*.mjs 或 build 脚本变化时自动重建
 // .dsh-plugin/client.js（原地写入，保留 profile 硬链接）。配合 DSH 的
 // dsh-client-hmr：文件一变，浏览器即热装该插件，无需整页刷新或重启。
 //
