@@ -7,6 +7,7 @@ const PENDING_LABELS = {
 	approval: "待确认",
 	"plan-review": "待审查",
 	question: "提问中",
+	subagent: "子代理待交互",
 };
 const PENDING_UNKNOWN_LABEL = "待处理";
 
@@ -73,31 +74,97 @@ export function isSubagentRow(row, byId = {}) {
 	return row?.origin === "subagent" && id !== undefined && id !== null && isRecord(byId[id]);
 }
 
-function subagentParentId(row, byId = {}) {
-	return isSubagentRow(row, byId) ? row.parentId : undefined;
+const LIVE_JOB_STATUSES = new Set(["running", "stopping"]);
+
+/** 后台任务是否仍占用会话：stopping 尚未收尾，也按活跃处理；终态不再托住主会话。 */
+export function isLiveJobStatus(status) {
+	return typeof status === "string" && LIVE_JOB_STATUSES.has(status);
 }
 
-function isOwnActiveRow(row, byId = {}) {
-	if (!isRecord(row)) return false;
-	return row.running === true || row.pendingInteraction !== undefined;
+/** 取某个会话名下的活跃后台任务（只保留 id 与 status，避免把宿主 JobView 引用带出核心层）。 */
+export function liveJobsOf(jobsBySession, id) {
+	if (!isRecord(jobsBySession)) return [];
+	const list = jobsBySession[String(id)];
+	if (!Array.isArray(list)) return [];
+	const live = [];
+	for (const job of list) {
+		if (!isRecord(job) || !isLiveJobStatus(job.status)) continue;
+		live.push({ id: typeof job.id === "string" ? job.id : "", status: job.status });
+	}
+	return live;
 }
 
-/** 沿实际子代理关系上溯：includeSelf 包含活动会话自身，否则只收集活动会话的祖先。 */
-function lineageActiveIds(byId, includeSelf, isExcluded = null) {
-	const ids = new Set();
-	for (const id in byId) {
-		const row = byId[id];
-		if (isExcluded?.(id) || !isOwnActiveRow(row, byId)) continue;
-		const seen = new Set();
-		let currentId = includeSelf ? id : subagentParentId(row, byId);
-		while (currentId !== undefined && currentId !== null && isRecord(byId[currentId]) && !seen.has(String(currentId))) {
-			if (isExcluded?.(currentId)) break;
-			seen.add(String(currentId));
-			ids.add(String(currentId));
-			currentId = subagentParentId(byId[currentId], byId);
+/**
+ * 建立子代理 → 父会话关系：
+ * - byId 中所有 origin === "subagent" 的行（含嵌套行）；
+ * - projectionsBySession 的 subagentCatalog（即使父行不在 byId，也能沿目录上溯）。
+ * external 目录条目没有本地子会话，保留关系仅用于承接其可观测后台任务；
+ * 它们本身没有 running/pending 行时不会成为活动子代理。
+ */
+function subagentParentById(snapshot, byId) {
+	const parents = new Map();
+	const projections = isRecord(snapshot?.projectionsBySession) ? snapshot.projectionsBySession : {};
+	for (const [parentId, projection] of Object.entries(projections)) {
+		const catalog = projection?.values?.subagentCatalog;
+		if (!Array.isArray(catalog)) continue;
+		const parentKey = String(parentId);
+		for (const child of catalog) {
+			if (!isRecord(child) || child.id === undefined || child.id === null) continue;
+			const childId = String(child.id);
+			if (childId === "" || childId === parentKey || parents.has(childId)) continue;
+			parents.set(childId, parentKey);
 		}
 	}
-	return ids;
+	for (const [id, row] of Object.entries(byId)) {
+		if (!isRecord(row) || row.origin !== "subagent") continue;
+		if (row.parentId === undefined || row.parentId === null) continue;
+		const key = String(id);
+		const parentKey = String(row.parentId);
+		if (key === parentKey || parents.has(key)) continue;
+		parents.set(key, parentKey);
+	}
+	return parents;
+}
+
+/** 每个会话名下活跃后台任务数量（running/stopping），按会话键索引。 */
+function liveJobCountsBySession(jobsBySession) {
+	const counts = new Map();
+	if (!isRecord(jobsBySession)) return counts;
+	for (const id of Object.keys(jobsBySession)) {
+		const live = liveJobsOf(jobsBySession, id);
+		if (live.length > 0) counts.set(String(id), live.length);
+	}
+	return counts;
+}
+
+/**
+ * 把活动子代理（running、pendingInteraction 或持有活跃后台任务）沿父链上溯，
+ * 汇总到每个祖先会话：count 为活动子代理总数（含嵌套），pending 表示至少一个在等交互。
+ * 已归档节点不参与；父链带 seen 防止异常自环。
+ */
+function activeSubagentAncestors(byId, parents, liveJobCounts, archived) {
+	const buckets = new Map();
+	for (const id of parents.keys()) {
+		if (archived.has(id)) continue;
+		const row = byId[id];
+		const pending = isRecord(row)
+			&& row.pendingInteraction !== undefined
+			&& row.pendingInteraction !== null;
+		const running = (isRecord(row) && row.running === true) || (liveJobCounts.get(id) ?? 0) > 0;
+		if (!pending && !running) continue;
+		const seen = new Set([id]);
+		let parent = parents.get(id);
+		while (parent !== undefined && parent !== null && !seen.has(parent)) {
+			if (archived.has(parent)) break;
+			seen.add(parent);
+			const bucket = buckets.get(parent) ?? { count: 0, pending: false };
+			bucket.count += 1;
+			if (pending) bucket.pending = true;
+			buckets.set(parent, bucket);
+			parent = parents.get(parent);
+		}
+	}
+	return buckets;
 }
 
 function completionFor(id, completions) {
@@ -171,15 +238,22 @@ export function workspaceInfoForSession(sessionId, workspaceItems, byId = {}) {
 	return { title, key: title ? cleanText(workspace?.path) || title : "" };
 }
 
-/** 把 sessionStatus 快照的 pendingInteraction 叠加到会话行副本上。 */
+/** 把 sessionStatus 快照的实时 running 与 pendingInteraction 叠加到会话行副本上。 */
 function applyStatusOverlay(snapshot, statusSnapshot) {
 	if (!(statusSnapshot instanceof Map) || statusSnapshot.size === 0 || !isRecord(snapshot?.byId)) return snapshot;
 	const byId = { ...snapshot.byId };
 	for (const [id, status] of statusSnapshot) {
 		const row = byId[id];
-		const kind = status?.pendingInteraction?.kind;
-		if (!isRecord(row) || typeof kind !== "string") continue;
-		byId[id] = { ...row, pendingInteraction: kind };
+		if (!isRecord(row) || !isRecord(status)) continue;
+		let next = row;
+		if (typeof status.running === "boolean" && next.running !== status.running) {
+			next = { ...next, running: status.running };
+		}
+		const kind = status.pendingInteraction?.kind;
+		if (typeof kind === "string" && next.pendingInteraction !== kind) {
+			next = { ...next, pendingInteraction: kind };
+		}
+		if (next !== row) byId[id] = next;
 	}
 	return { ...snapshot, byId };
 }
@@ -231,16 +305,22 @@ export function listLoadState(snapshot) {
 /**
  * 派生侧栏入口/弹窗/执行列表所需的主会话条目（按运行中优先、进入状态时间倒序排列）。
  * 只会产出主会话（parentId 恒为 null）：kind 为 running 或 awaiting，awaiting 时带 waitClass。
- * options: { snapshot, workspaceItems, completions, archivedIds, currentId }
+ * options: { snapshot, workspaceItems, completions, archivedIds, currentId, jobsBySession }
+ *
+ * 主会话的回合结束不必然代表工作结束：只要自身或任意活动子代理仍持有
+ * running/stopping 后台任务（jobsBySession），或存在活动子代理，就保持 running，
+ * 暂缓进入 done/error 终态；子代理自身 pendingInteraction 时主会话归入
+ * awaiting blocked（pendingKind = "subagent"），由渲染层显示「子代理待交互」。
  */
 export function buildEntries(options = {}) {
-	const { snapshot, workspaceItems, completions = null, archivedIds = [], currentId } = options ?? {};
+	const { snapshot, workspaceItems, completions = null, archivedIds = [], currentId, jobsBySession = null } = options ?? {};
 	const byId = isRecord(snapshot) && isRecord(snapshot.byId) ? snapshot.byId : {};
 	const ids = Array.isArray(snapshot?.ids) ? snapshot.ids : [];
 	const archived = new Set((Array.isArray(archivedIds) ? archivedIds : []).map((id) => String(id)));
-	const excluded = (id) => archived.has(String(id));
 	const current = currentId === undefined ? currentIdOf(snapshot) : currentId;
-	const descendantActive = lineageActiveIds(byId, false, excluded);
+	const liveJobCounts = liveJobCountsBySession(jobsBySession);
+	const subagentParents = subagentParentById(snapshot, byId);
+	const activeSubagents = activeSubagentAncestors(byId, subagentParents, liveJobCounts, archived);
 	const workspaceIndex = buildWorkspaceIndex(workspaceItems);
 	const order = new Map();
 	const mainIds = [];
@@ -259,17 +339,27 @@ export function buildEntries(options = {}) {
 		if (!isRecord(row)) continue;
 		const pending = row.pendingInteraction !== undefined && row.pendingInteraction !== null;
 		const running = row.running === true;
-		const descendant = descendantActive.has(key);
+		const liveJobCount = liveJobCounts.get(key) ?? 0;
+		const subagentInfo = activeSubagents.get(key) ?? null;
+		const activeSubagentCount = subagentInfo?.count ?? 0;
+		const subagentWaiting = subagentInfo?.pending === true;
+		const backgroundActive = liveJobCount > 0 || activeSubagentCount > 0;
 		const completion = completionFor(key, completions);
 		const done = completionReminder(row, completion, false);
 		const err = errorReminder(row, completion, false);
-		const idle = !pending && !running && !descendant;
+		const idle = !pending && !running && !backgroundActive;
 		let kind = null;
 		let waitClass;
+		let pendingKind;
 		if (pending) {
 			kind = "awaiting";
 			waitClass = "blocked";
-		} else if (running || descendant) {
+			pendingKind = typeof row.pendingInteraction === "string" ? row.pendingInteraction : undefined;
+		} else if (subagentWaiting) {
+			kind = "awaiting";
+			waitClass = "blocked";
+			pendingKind = "subagent";
+		} else if (running || backgroundActive) {
 			kind = "running";
 		} else if (err) {
 			kind = "awaiting";
@@ -297,9 +387,13 @@ export function buildEntries(options = {}) {
 			workspaceKey: workspace.key,
 			isCurrent: current !== null && current !== undefined && String(current) === key,
 			waitClass,
-			pendingKind: waitClass === "blocked" && typeof row.pendingInteraction === "string" ? row.pendingInteraction : undefined,
+			pendingKind,
 			stateAt,
 			idle,
+			liveJobCount,
+			activeSubagentCount,
+			subagentWaiting,
+			backgroundActive,
 		});
 	}
 	const isRunningEntry = (entry) => entry.kind === "running";

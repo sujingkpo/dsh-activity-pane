@@ -287,6 +287,7 @@ window.__harness = (() => {
   const sessionsStore = { snapshot: { phase: "ready", ids: [], byId: {} }, listeners: new Set() };
   const workspacesStore = { snapshot: { phase: "ready", items: [], archivedSessionIds: [] }, listeners: new Set() };
   const statusStore = { snapshot: new Map(), listeners: new Set() };
+  const jobsStore = { snapshot: { rows: {}, observed: {} }, listeners: new Set(), watched: new Set(), stopCalls: 0 };
   const opened = [];
   const hostClicks = [];
   let statusMap = new Map();
@@ -315,6 +316,10 @@ window.__harness = (() => {
   function setStatus(entries) {
     statusMap = new Map(entries);
     for (const fn of [...statusStore.listeners]) fn();
+  }
+  function setJobs(rows) {
+    jobsStore.snapshot = { rows: rows || {}, observed: {} };
+    for (const fn of [...jobsStore.listeners]) fn();
   }
   setSessions(initialRows);
   setWorkspaces([
@@ -350,6 +355,23 @@ window.__harness = (() => {
     sessions: { list: { getSnapshot: () => sessionsStore.snapshot, subscribe: (fn) => { sessionsStore.listeners.add(fn); return () => sessionsStore.listeners.delete(fn); } } },
     workspaces: { list: { getSnapshot: () => workspacesStore.snapshot, subscribe: (fn) => { workspacesStore.listeners.add(fn); return () => workspacesStore.listeners.delete(fn); } } },
     uiSession: { sessionStatus: { getSnapshot: () => statusMap, subscribe: (fn) => { statusStore.listeners.add(fn); return () => statusStore.listeners.delete(fn); } } },
+    jobs: {
+      state: {
+        getSnapshot: () => jobsStore.snapshot,
+        subscribe: (fn) => { jobsStore.listeners.add(fn); return () => jobsStore.listeners.delete(fn); },
+      },
+      watchRows: (sessionId) => {
+        const id = String(sessionId);
+        jobsStore.watched.add(id);
+        let stopped = false;
+        return () => {
+          if (stopped) return;
+          stopped = true;
+          jobsStore.stopCalls += 1;
+          jobsStore.watched.delete(id);
+        };
+      },
+    },
     uiWorkspace: { openSession: (id) => { opened.push(String(id)); } },
     configForms: { get: (namespace) => (namespace === "dsh-live-sessions" ? configController : null) },
     slots: {
@@ -385,7 +407,7 @@ window.__harness = (() => {
     return mod.name;
   }
   function wait(ms) { return new Promise((resolve) => setTimeout(resolve, ms)); }
-  return { start: start, services: services, emitAcks: emitAcks, setStatus: setStatus, setWorkspaces: setWorkspaces, setSessions: setSessions, updateConfig: updateConfig, configController: configController, configListeners: configListeners, wait: wait, opened: opened, hostClicks: hostClicks, initialRows: initialRows, initialAcks: initialAcks, now: now };
+  return { start: start, services: services, emitAcks: emitAcks, setStatus: setStatus, setWorkspaces: setWorkspaces, setSessions: setSessions, setJobs: setJobs, jobWatchedIds: () => [...jobsStore.watched], jobListenerCount: () => jobsStore.listeners.size, jobStopCalls: () => jobsStore.stopCalls, updateConfig: updateConfig, configController: configController, configListeners: configListeners, wait: wait, opened: opened, hostClicks: hostClicks, initialRows: initialRows, initialAcks: initialAcks, now: now };
 })();
 </script>
 </body></html>`;
@@ -601,7 +623,7 @@ if (beforeCycles.heap !== null && afterCycles.heap !== null) {
 
 // 卸载清理：再次 apply 会先清理旧实例；验证节点、样式、事件连接与全局清理入口被回收。
 const cleanupResult = await page.evaluate(() => {
-	const before = { nodes: document.querySelectorAll("*").length, esClosed: window.__esClosed || 0 };
+	const before = { nodes: document.querySelectorAll("*").length, esClosed: window.__esClosed || 0, jobWatchers: window.__harness.jobWatchedIds().length };
 	window.__activityCleanup();
 	const afterCleanup = {
 		nodes: document.querySelectorAll("*").length,
@@ -616,6 +638,8 @@ const cleanupResult = await page.evaluate(() => {
 		glyphAfterCleanup: document.querySelectorAll(".dap-badge-glyph").length,
 		settingsCardAfterCleanup: document.querySelectorAll("#settings-host .dap-settings-card").length,
 		configListenersAfterCleanup: window.__harness.configListeners.size,
+		jobWatchersAfterCleanup: window.__harness.jobWatchedIds().length,
+		jobListenersAfterCleanup: window.__harness.jobListenerCount(),
 	};
 	return { before, afterCleanup };
 });
@@ -630,7 +654,143 @@ assert.equal(cleanupResult.afterCleanup.legacyGlobalKey, false);
 assert.equal(cleanupResult.afterCleanup.glyphAfterCleanup, 0, "卸载后应解除 slots 注册并卸载角标组件");
 assert.equal(cleanupResult.afterCleanup.settingsCardAfterCleanup, 0, "卸载后应注销插件页设置卡片");
 assert.equal(cleanupResult.afterCleanup.configListenersAfterCleanup, 0, "卸载后应解除宿主配置订阅");
+assert.equal(cleanupResult.afterCleanup.jobWatchersAfterCleanup, 0, "卸载后应停止全部后台任务 roster 订阅");
+assert.equal(cleanupResult.afterCleanup.jobListenersAfterCleanup, 0, "卸载后应解除 jobs.state 订阅");
+assert.ok(cleanupResult.before.jobWatchers > 0, "运行期应按会话维护 jobs.watchRows 订阅");
 assert.equal(consoleErrors.length, 0, `页面不应出现未捕获异常：${consoleErrors.join(" | ")}`);
+
+// ---- 后台任务与活动子代理：主会话保持运行中/子代理待交互，收尾后才进入终态 ----
+const bgPage = await browser.newPage({ viewport: { width: 1440, height: 900 }, deviceScaleFactor: 1 });
+const bgErrors = [];
+bgPage.on("pageerror", (error) => bgErrors.push(String(error)));
+await bgPage.goto(pageUrl, { waitUntil: "domcontentloaded" });
+await bgPage.addScriptTag({ content: bundle });
+await bgPage.evaluate(() => window.__harness.start());
+await bgPage.waitForFunction(() => Boolean(document.querySelector(".dap-badge-glyph")), null, { timeout: 5000 });
+await bgPage.evaluate(() => {
+	const now = window.__harness.now;
+	const rows = [
+		{ id: "bg-main", displayTitle: "后台收尾", updatedAt: now - 10, cwd: "/work/alpha" },
+		{ id: "bg-err", displayTitle: "错误后收尾", updatedAt: now - 20, cwd: "/work/beta" },
+		{ id: "sub-wait", displayTitle: "子代理等待交互", updatedAt: now - 30, cwd: "/work/alpha" },
+		{ id: "sub-wait-child", displayTitle: "提问子代理", origin: "subagent", parentId: "sub-wait", updatedAt: now - 31, cwd: "/work/alpha" },
+		{ id: "sub-run", displayTitle: "子代理运行中", updatedAt: now - 40, cwd: "/work/beta" },
+		{ id: "sub-run-child", displayTitle: "运行子代理", origin: "subagent", parentId: "sub-run", running: false, updatedAt: now - 41, cwd: "/work/beta" },
+		{ id: "sub-job", displayTitle: "子代理后台任务", updatedAt: now - 50, cwd: "/work/alpha" },
+		{ id: "sub-job-child", displayTitle: "持有任务子代理", origin: "subagent", parentId: "sub-job", updatedAt: now - 51, cwd: "/work/alpha" },
+		{ id: "done-main", displayTitle: "正常已完成", updatedAt: now - 60, cwd: "/work/beta" },
+		{ id: "archived-bg", displayTitle: "归档后台", updatedAt: now - 70, cwd: "/work/alpha" },
+	];
+	const acks = {
+		"bg-main": { lastTurnEnd: now - 10, lastTurnEndKind: "completed", ackedAt: null },
+		"bg-err": { lastTurnEnd: now - 20, lastTurnEndKind: "error", ackedAt: null },
+		"sub-wait": { lastTurnEnd: now - 30, lastTurnEndKind: "completed", ackedAt: null },
+		"sub-run": { lastTurnEnd: now - 40, lastTurnEndKind: "completed", ackedAt: null },
+		"sub-job": { lastTurnEnd: now - 50, lastTurnEndKind: "completed", ackedAt: null },
+		"done-main": { lastTurnEnd: now - 60, lastTurnEndKind: "completed", ackedAt: null },
+		"archived-bg": { lastTurnEnd: now - 70, lastTurnEndKind: "completed", ackedAt: null },
+	};
+	window.__harness.setWorkspaces([
+		{ title: "后台测试", path: "/work/alpha", sessionIds: ["bg-main", "sub-wait", "sub-wait-child", "sub-job", "sub-job-child", "archived-bg"] },
+		{ title: "子代理测试", path: "/work/beta", sessionIds: ["bg-err", "sub-run", "sub-run-child", "done-main"] },
+	], ["archived-bg"]);
+	window.__harness.setStatus([
+		["sub-wait-child", { pendingInteraction: { kind: "question" } }],
+		["sub-run-child", { running: true }],
+	]);
+	window.__harness.emitAcks(acks, "state");
+	window.__harness.setSessions(rows);
+	window.__harness.setJobs({
+		"bg-main": [{ id: "j1", status: "running" }, { id: "j2", status: "stopping" }, { id: "j3", status: "completed" }],
+		"bg-err": [{ id: "j4", status: "running" }],
+		"sub-job-child": [{ id: "j5", status: "stopping" }],
+		"archived-bg": [{ id: "j6", status: "running" }],
+	});
+});
+await bgPage.waitForFunction(() => document.querySelectorAll(".dap-side-run-item").length === 6
+	&& [...document.querySelectorAll(".dap-side-run-name")].some((el) => el.textContent === "后台收尾"), null, { timeout: 5000 });
+const bgInitial = await bgPage.evaluate(() => ({
+	sideItems: [...document.querySelectorAll(".dap-side-run-item")].map((el) => ({
+		name: el.querySelector(".dap-side-run-name")?.textContent,
+		meta: el.querySelector(".dap-side-run-meta")?.textContent,
+		tone: el.dataset.tone,
+	})),
+	watched: window.__harness.jobWatchedIds().sort(),
+	glyphLabel: document.querySelector(".dap-badge-glyph")?.getAttribute("aria-label"),
+}));
+assert.deepEqual(bgInitial.sideItems.map((item) => item.name), ["后台收尾", "错误后收尾", "子代理运行中", "子代理后台任务", "子代理等待交互", "正常已完成"]);
+assert.deepEqual(bgInitial.sideItems.map((item) => item.tone), ["running", "running", "running", "running", "blocked", "done"]);
+assert.deepEqual(bgInitial.sideItems.map((item) => item.meta), [
+	"后台测试 · 运行中 · 后台任务 2",
+	"子代理测试 · 运行中 · 后台任务 1",
+	"子代理测试 · 运行中 · 子代理 1",
+	"后台测试 · 运行中 · 子代理 1",
+	"后台测试 · 子代理待交互",
+	"子代理测试 · 未读",
+]);
+assert.deepEqual(bgInitial.watched, ["bg-err", "bg-main", "done-main", "sub-job", "sub-job-child", "sub-run", "sub-run-child", "sub-wait", "sub-wait-child"], "应订阅非归档主会话与子代理，排除归档");
+assert.equal(bgInitial.glyphLabel, "活动会话：运行中 4，需要交互 1，已完成 1（未读 1），点击查看明细");
+
+await bgPage.click(".dap-badge-glyph");
+await bgPage.waitForFunction(() => document.querySelector(".dap-modal-backdrop")?.hidden === false, null, { timeout: 5000 });
+const bgModal = await bgPage.evaluate(() => Object.fromEntries(
+	[...document.querySelectorAll(".dap-modal-group")].map((group) => [
+		group.dataset.tone,
+		{
+			count: group.querySelectorAll(".dap-modal-item").length,
+			items: [...group.querySelectorAll(".dap-modal-item")].map((el) => ({
+				title: el.querySelector(".dap-modal-item-title")?.textContent,
+				state: el.querySelector(".dap-modal-item-state")?.textContent,
+				stateHidden: el.querySelector(".dap-modal-item-state")?.hidden,
+				unread: el.hasAttribute("data-unread"),
+			})),
+		},
+	]),
+));
+assert.deepEqual([bgModal.running.count, bgModal.interaction.count, bgModal.completed.count], [4, 1, 1]);
+assert.deepEqual(bgModal.running.items.map((item) => [item.title, item.state]), [
+	["后台收尾", "后台任务 2"],
+	["错误后收尾", "后台任务 1"],
+	["子代理运行中", "子代理 1"],
+	["子代理后台任务", "子代理 1"],
+]);
+assert.deepEqual(bgModal.interaction.items.map((item) => [item.title, item.state, item.unread]), [["子代理等待交互", "子代理待交互", false]]);
+assert.deepEqual(bgModal.completed.items.map((item) => [item.title, item.state, item.unread]), [["正常已完成", "未读", true]]);
+await bgPage.click(".dap-modal-close");
+await bgPage.waitForFunction(() => document.querySelector(".dap-modal-backdrop")?.hidden === true, null, { timeout: 5000 });
+
+// 收尾：后台任务 terminated、子代理交互解除并退出运行 -> 主会话按原回合结果进入已完成/出错。
+await bgPage.evaluate(() => {
+	window.__harness.setStatus([["sub-run-child", { running: false }]]);
+	window.__harness.setJobs({
+		"bg-main": [{ id: "j1", status: "completed" }, { id: "j2", status: "killed" }],
+		"bg-err": [{ id: "j4", status: "failed" }],
+	});
+});
+await bgPage.waitForFunction(() => document.querySelectorAll(".dap-side-run-item").length === 6
+	&& [...document.querySelectorAll(".dap-side-run-item")].every((el) => el.dataset.tone === "done" || el.dataset.tone === "error"), null, { timeout: 5000 });
+const bgDrained = await bgPage.evaluate(() => ({
+	sideItems: [...document.querySelectorAll(".dap-side-run-item")].map((el) => ({
+		name: el.querySelector(".dap-side-run-name")?.textContent,
+		meta: el.querySelector(".dap-side-run-meta")?.textContent,
+		tone: el.dataset.tone,
+	})),
+	glyphLabel: document.querySelector(".dap-badge-glyph")?.getAttribute("aria-label"),
+}));
+assert.deepEqual(bgDrained.sideItems.map((item) => item.name), ["后台收尾", "错误后收尾", "子代理等待交互", "子代理运行中", "子代理后台任务", "正常已完成"]);
+assert.deepEqual(bgDrained.sideItems.map((item) => item.tone), ["done", "error", "done", "done", "done", "done"]);
+assert.equal(bgDrained.sideItems[0].meta, "后台测试 · 未读");
+assert.equal(bgDrained.sideItems[1].meta, "子代理测试 · 出错未读");
+assert.equal(bgDrained.sideItems[2].meta, "后台测试 · 未读");
+assert.equal(bgDrained.glyphLabel, "活动会话：运行中 0，需要交互 0，已完成 5（未读 5），点击查看明细");
+const bgCleanupResult = await bgPage.evaluate(() => {
+	window.__activityCleanup();
+	return { watchers: window.__harness.jobWatchedIds().length, listeners: window.__harness.jobListenerCount() };
+});
+assert.equal(bgCleanupResult.watchers, 0, "后台场景卸载后应释放全部 jobs.watchRows 订阅");
+assert.equal(bgCleanupResult.listeners, 0, "后台场景卸载后应解除 jobs.state 订阅");
+assert.equal(bgErrors.length, 0, `后台任务场景不应出现未捕获异常：${bgErrors.join(" | ")}`);
+await bgPage.close();
 
 console.log(JSON.stringify({
 	phase: "browser",

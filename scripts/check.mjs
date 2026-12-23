@@ -15,6 +15,8 @@ import {
 	currentIdOf,
 	doneEntryUnread,
 	errorReminder,
+	isLiveJobStatus,
+	liveJobsOf,
 	orphanRecordIds,
 	reconcileOrphans,
 	truncateErrorNote,
@@ -131,6 +133,125 @@ const root = dirname(dirname(fileURLToPath(import.meta.url)));
 	assert.deepEqual([entries[0].kind, entries[0].waitClass], ["awaiting", "blocked"], "待交互状态优先于提醒");
 }
 
+// ---- 后台任务、活动子代理与终态门禁 ----
+{
+	assert.equal(isLiveJobStatus("running"), true);
+	assert.equal(isLiveJobStatus("stopping"), true);
+	assert.equal(isLiveJobStatus("completed"), false);
+	assert.equal(isLiveJobStatus("killed"), false);
+	assert.equal(isLiveJobStatus("failed"), false);
+	assert.equal(isLiveJobStatus(undefined), false);
+	assert.deepEqual(
+		liveJobsOf({ a: [{ id: "j1", status: "running" }, { id: "j2", status: "stopping" }, { id: "j3", status: "completed" }] }, "a"),
+		[{ id: "j1", status: "running" }, { id: "j2", status: "stopping" }],
+		"只有 running/stopping 后台任务属于活跃占用",
+	);
+	assert.deepEqual(liveJobsOf(null, "a"), []);
+}
+{
+	const snapshot = {
+		phase: "ready",
+		ids: [
+			"job-main", "job-error", "sub-pending", "sub-pending-child", "sub-running", "sub-running-child",
+			"sub-job", "sub-job-child", "nested-main", "nested-child", "nested-grandchild", "done-main",
+			"finished-sub-main", "finished-child", "archived-main",
+		],
+		byId: {
+			"job-main": { id: "job-main", displayTitle: "后台收尾", updatedAt: 100 },
+			"job-error": { id: "job-error", displayTitle: "错误后收尾", updatedAt: 90 },
+			"sub-pending": { id: "sub-pending", displayTitle: "子代理等待", updatedAt: 80 },
+			"sub-pending-child": { id: "sub-pending-child", displayTitle: "子代理", origin: "subagent", parentId: "sub-pending", updatedAt: 81 },
+			"sub-running": { id: "sub-running", displayTitle: "运行子代理", updatedAt: 70 },
+			"sub-running-child": { id: "sub-running-child", displayTitle: "运行子代理", origin: "subagent", parentId: "sub-running", updatedAt: 71 },
+			"sub-job": { id: "sub-job", displayTitle: "子代理后台", updatedAt: 60 },
+			"sub-job-child": { id: "sub-job-child", displayTitle: "持有任务子代理", origin: "subagent", parentId: "sub-job", updatedAt: 61 },
+			"nested-main": { id: "nested-main", displayTitle: "嵌套子代理", updatedAt: 50 },
+			"nested-child": { id: "nested-child", displayTitle: "中间子代理", origin: "subagent", parentId: "nested-main", updatedAt: 51 },
+			"nested-grandchild": { id: "nested-grandchild", displayTitle: "孙代理", origin: "subagent", parentId: "nested-child", running: true, updatedAt: 52 },
+			"done-main": { id: "done-main", displayTitle: "正常完成", updatedAt: 40 },
+			"finished-sub-main": { id: "finished-sub-main", displayTitle: "子代理已结束", updatedAt: 30 },
+			"finished-child": { id: "finished-child", displayTitle: "已结束子代理", origin: "subagent", parentId: "finished-sub-main", updatedAt: 31 },
+			"archived-main": { id: "archived-main", displayTitle: "归档后台", updatedAt: 20 },
+		},
+		projectionsBySession: {
+			"nested-main": { values: { subagentCatalog: [{ id: "nested-child", mode: "continuable" }] } },
+		},
+	};
+	const completions = new Map([
+		["job-main", { lastTurnEnd: 1000, lastTurnEndKind: "completed", ackedAt: null }],
+		["job-error", { lastTurnEnd: 1100, lastTurnEndKind: "error", ackedAt: null }],
+		["sub-pending", { lastTurnEnd: 1200, lastTurnEndKind: "completed", ackedAt: null }],
+		["sub-running", { lastTurnEnd: 1300, lastTurnEndKind: "completed", ackedAt: null }],
+		["sub-job", { lastTurnEnd: 1400, lastTurnEndKind: "completed", ackedAt: null }],
+		["nested-main", { lastTurnEnd: 1500, lastTurnEndKind: "completed", ackedAt: null }],
+		["done-main", { lastTurnEnd: 1600, lastTurnEndKind: "completed", ackedAt: null }],
+		["finished-sub-main", { lastTurnEnd: 1700, lastTurnEndKind: "completed", ackedAt: null }],
+		["archived-main", { lastTurnEnd: 1800, lastTurnEndKind: "completed", ackedAt: null }],
+	]);
+	const statusSnapshot = new Map([
+		["sub-pending-child", { pendingInteraction: { kind: "question" } }],
+		["sub-running-child", { running: true }],
+	]);
+	const model = createStatusOverlayMemo()(snapshot, statusSnapshot);
+	const jobsBySession = {
+		"job-main": [{ id: "j1", status: "running" }, { id: "j2", status: "stopping" }, { id: "j3", status: "completed" }],
+		"job-error": [{ id: "je", status: "running" }],
+		"sub-job-child": [{ id: "js", status: "stopping" }],
+		"archived-main": [{ id: "ja", status: "running" }],
+	};
+	const entries = buildEntries({ snapshot: model, workspaceItems: [], completions, archivedIds: ["archived-main"], jobsBySession });
+	const byId = new Map(entries.map((entry) => [entry.id, entry]));
+	assert.deepEqual(
+		[...byId.keys()].sort(),
+		["done-main", "finished-sub-main", "job-error", "job-main", "nested-main", "sub-job", "sub-pending", "sub-running"],
+		"归档主会话被排除，其余主会话都保留",
+	);
+	assert.equal(entries.every((entry) => entry.parentId === null), true);
+	let entry = byId.get("job-main");
+	assert.deepEqual([entry.kind, entry.waitClass, entry.liveJobCount, entry.backgroundActive, entry.activeSubagentCount], ["running", undefined, 2, true, 0], "pending 的 completed 后台任务不算占用");
+	entry = byId.get("job-error");
+	assert.deepEqual([entry.kind, entry.waitClass, entry.liveJobCount], ["running", undefined, 1], "后台任务活跃时错误提醒也不得提前进入出错终态");
+	entry = byId.get("sub-pending");
+	assert.deepEqual([entry.kind, entry.waitClass, entry.pendingKind, entry.subagentWaiting, entry.activeSubagentCount, entry.backgroundActive], ["awaiting", "blocked", "subagent", true, 1, true], "活动子代理待交互应映射为子代理待交互");
+	entry = byId.get("sub-running");
+	assert.deepEqual([entry.kind, entry.activeSubagentCount, entry.backgroundActive], ["running", 1, true], "sessionStatus.running 覆盖子代理行 running 并托住主会话");
+	entry = byId.get("sub-job");
+	assert.deepEqual([entry.kind, entry.liveJobCount, entry.activeSubagentCount, entry.backgroundActive], ["running", 0, 1, true], "子代理名下后台任务应上溯托住主会话");
+	entry = byId.get("nested-main");
+	assert.deepEqual([entry.kind, entry.activeSubagentCount, entry.backgroundActive], ["running", 1, true], "嵌套子代理沿 catalogs 上溯，中间不活跃子代理不计数");
+	assert.deepEqual([byId.get("done-main").kind, byId.get("done-main").waitClass, byId.get("done-main").backgroundActive], ["awaiting", "done", false]);
+	assert.deepEqual([byId.get("finished-sub-main").kind, byId.get("finished-sub-main").waitClass, byId.get("finished-sub-main").activeSubagentCount], ["awaiting", "done", 0], "已结束子代理不应无限托住主会话");
+	assert.equal(byId.has("archived-main"), false, "归档主会话即使有后台任务也不重新出现");
+
+	const drained = buildEntries({
+		snapshot: model,
+		workspaceItems: [],
+		completions,
+		archivedIds: ["archived-main"],
+		jobsBySession: { "job-main": [{ id: "j1", status: "completed" }], "job-error": [{ id: "je", status: "failed" }] },
+	});
+	const drainedById = new Map(drained.map((entry) => [entry.id, entry]));
+	assert.deepEqual([drainedById.get("job-main").kind, drainedById.get("job-main").waitClass, drainedById.get("job-main").backgroundActive], ["awaiting", "done", false], "后台任务收尾后主会话进入已完成");
+	assert.deepEqual([drainedById.get("job-error").kind, drainedById.get("job-error").waitClass], ["awaiting", "error"], "后台任务收尾后错误提醒恢复为出错");
+
+	const releasedModel = createStatusOverlayMemo()(snapshot, new Map([
+		["sub-pending-child", {}],
+		["sub-running-child", { running: false }],
+		["nested-grandchild", { running: false }],
+	]));
+	const released = buildEntries({
+		snapshot: releasedModel,
+		workspaceItems: [],
+		completions,
+		archivedIds: ["archived-main"],
+		jobsBySession: { "job-main": [{ id: "j1", status: "completed" }], "job-error": [{ id: "je", status: "failed" }] },
+	});
+	const releasedById = new Map(released.map((entry) => [entry.id, entry]));
+	assert.deepEqual([releasedById.get("sub-pending").kind, releasedById.get("sub-pending").waitClass, releasedById.get("sub-pending").pendingKind], ["awaiting", "done", undefined], "子代理交互解除后主会话转为已完成");
+	assert.deepEqual([releasedById.get("sub-running").kind, releasedById.get("sub-running").waitClass, releasedById.get("sub-running").activeSubagentCount], ["awaiting", "done", 0]);
+	assert.deepEqual([releasedById.get("nested-main").kind, releasedById.get("nested-main").waitClass, releasedById.get("nested-main").activeSubagentCount], ["awaiting", "done", 0]);
+}
+
 // ---- 状态覆盖层 memo ----
 {
 	const base = { ids: ["s"], byId: { s: { id: "s", displayTitle: "状态叠加", updatedAt: 1 } } };
@@ -143,6 +264,9 @@ const root = dirname(dirname(fileURLToPath(import.meta.url)));
 	assert.equal(base.byId.s.pendingInteraction, undefined, "不修改宿主基快照");
 	const entries = buildEntries({ snapshot: first, workspaceItems: [], completions: new Map() });
 	assert.deepEqual([entries[0].kind, entries[0].waitClass], ["awaiting", "blocked"]);
+	const runningOverlay = memo(base, new Map([["s", { running: true }]]));
+	assert.equal(runningOverlay.byId.s.running, true, "状态覆盖层同步实时 running");
+	assert.equal(base.byId.s.running, undefined, "运行态覆盖同样不修改宿主基快照");
 }
 
 // ---- 当前会话与工作区索引 ----
@@ -214,7 +338,7 @@ const root = dirname(dirname(fileURLToPath(import.meta.url)));
 	assert.ok(bundle.includes("window.__ModuleLoader__.load({"), "客户端 bundle 保持宿主模块加载格式");
 	assert.ok(bundle.includes('id: "dsh-live-sessions"'));
 	assert.equal(bundle.includes('id: "dsh-activity-pane"'), false, "bundle 模块 id 应使用新项目名");
-	for (const token of ["dap-badge-glyph", "dap-side-run", "/acks/stream", "全部标记为已读", "sidebarEntryEnabled", "plugins.bundle.config", "pruneClientState", "migrateLegacyStorage", "releaseSideRunSection"]) {
+	for (const token of ["dap-badge-glyph", "dap-side-run", "/acks/stream", "全部标记为已读", "sidebarEntryEnabled", "plugins.bundle.config", "pruneClientState", "migrateLegacyStorage", "releaseSideRunSection", "jobs.watchRows", "子代理待交互"]) {
 		assert.ok(bundle.includes(token), `生成物应包含 ${token}`);
 	}
 	for (const removed of ["createPaneSettingsCard", "connectSidebarRight", "quickSwitch", "turnStats", "parseBusyIdsParam", "interactionPromptEl"]) {

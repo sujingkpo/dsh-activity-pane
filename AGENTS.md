@@ -12,8 +12,8 @@
 
 ## 目录与职责
 
-- `src/client.mjs` — 浏览器运行时（注入 `sessions`/`workspaces`/`uiSession`/`uiWorkspace`）：入口/弹窗/内嵌列表、`sidebarEntryEnabled` 读取与插件页开关卡片、已读游标、自清理与 DOM 自愈。
-- `src/core.mjs` — 纯函数层：快照 → 主会话条目、三组归类、已读/提醒判定、ack 补丁与孤儿判定；不触碰 DOM，可 Node 单测。
+- `src/client.mjs` — 浏览器运行时（注入 `sessions`/`workspaces`/`uiSession`/`jobs`/`uiWorkspace`）：入口/弹窗/内嵌列表、`sidebarEntryEnabled` 读取与插件页开关卡片、按会话维护 `jobs.watchRows` roster 订阅、已读游标、自清理与 DOM 自愈。
+- `src/core.mjs` — 纯函数层：快照与 `jobsBySession` → 主会话条目、三组归类、后台任务/活动子代理占用与终态门禁、已读/提醒判定、ack 补丁与孤儿判定；不触碰 DOM，可 Node 单测。
 - `src/host.mjs` — 宿主半：导出唯一配置 `Config.sidebarEntryEnabled`；订阅 `session/event` 维护完成/错误提醒事实；提供 `/dsh-live-sessions/api/{acks,acks/stream,ack}`；持久化 `acks` 表并对账清理孤儿记录。
 - `src/navigation.mjs` — 仅转发 `uiWorkspace.openSession` 的跳转辅助。
 - `.dsh-plugin/index.mjs` — 静态宿主入口，转发 `Config`/`apply`/`inject`/`name` 自 `src/host.mjs`；免构建，不要在此写实现。

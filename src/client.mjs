@@ -6,7 +6,7 @@
 // 待关联记录、列表行节点、弹窗条目节点、失效监听与定时器在数据变化时或卸载时回收。
 
 const name = "dsh-live-sessions";
-const inject = ["sessions", "workspaces", "uiSession", "uiWorkspace"];
+const inject = ["sessions", "workspaces", "uiSession", "jobs", "uiWorkspace"];
 
 const LEGACY_STORAGE_PREFIX = "dsh-activity-pane:";
 const LEGACY_DONE_READ_STORAGE_KEY = `${LEGACY_STORAGE_PREFIX}done-read`;
@@ -491,6 +491,11 @@ function apply(ctx) {
 	let workspaceUnsubscribe = null;
 	let statusService = null;
 	let statusUnsubscribe = null;
+	let jobs = null;
+	let jobsUnsubscribe = null;
+	let lastJobsSig = "";
+	/** String(sessionId) → watchRows 返回的 stop；随会话列表差集与卸载回收。 */
+	const jobWatchById = new Map();
 
 	let syncTimer = null;
 	let lastSyncAt = 0;
@@ -630,6 +635,83 @@ function apply(ctx) {
 		syncTimer = setTimeout(deliverSync, wait);
 	}
 
+	function jobsRowsOf() {
+		try {
+			return jobs?.state?.getSnapshot?.()?.rows ?? null;
+		} catch {
+			return null;
+		}
+	}
+
+	/**
+	 * jobs 快照对可见结果的最小组签名：只关心 running/stopping 的任务身份与状态。
+	 * 输出行（observed）变化不改变签名，避免后台日志流唤醒侧栏渲染。
+	 */
+	function jobsLiveSignature(rows) {
+		if (rows === null || typeof rows !== "object") return "";
+		const parts = [];
+		for (const id of Object.keys(rows)) {
+			const list = rows[id];
+			if (!Array.isArray(list)) continue;
+			const live = [];
+			for (const job of list) {
+				if (job === null || typeof job !== "object") continue;
+				if (job.status !== "running" && job.status !== "stopping") continue;
+				live.push(`${typeof job.id === "string" ? job.id : ""}:${job.status}`);
+			}
+			if (live.length > 0) parts.push(`${id}=${live.sort().join(",")}`);
+		}
+		parts.sort();
+		return parts.join("|");
+	}
+
+	function handleJobsChange() {
+		if (disposed) return;
+		const sig = jobsLiveSignature(jobsRowsOf());
+		if (sig === lastJobsSig) return;
+		lastJobsSig = sig;
+		queueSync();
+	}
+
+	function releaseAllJobWatches() {
+		for (const stop of jobWatchById.values()) {
+			try {
+				stop?.();
+			} catch {}
+		}
+		jobWatchById.clear();
+	}
+
+	/** 对当前快照中的会话（含子代理行，排除归档）差集维护 jobs.watchRows，移除/卸载即停订。 */
+	function syncJobWatches(snapshot, archivedIds) {
+		if (disposed) return;
+		if (jobs === null || typeof jobs.watchRows !== "function") {
+			releaseAllJobWatches();
+			return;
+		}
+		const byId = snapshot !== null && typeof snapshot === "object" && snapshot.byId !== null && typeof snapshot.byId === "object"
+			? snapshot.byId
+			: {};
+		const archived = new Set((Array.isArray(archivedIds) ? archivedIds : []).map((id) => String(id)));
+		const wanted = new Set();
+		for (const id of Object.keys(byId)) {
+			if (!archived.has(String(id))) wanted.add(String(id));
+		}
+		for (const [id, stop] of [...jobWatchById]) {
+			if (wanted.has(id)) continue;
+			jobWatchById.delete(id);
+			try {
+				stop?.();
+			} catch {}
+		}
+		for (const id of wanted) {
+			if (jobWatchById.has(id)) continue;
+			try {
+				jobWatchById.set(id, jobs.watchRows(id) ?? null);
+			} catch {}
+		}
+	}
+
 	function installServiceSubscriptions() {
 		const nextSessions = optionalService("sessions");
 		const nextWorkspaces = optionalService("workspaces");
@@ -638,6 +720,7 @@ function apply(ctx) {
 			sessionUnsubscribe?.();
 			workspaceUnsubscribe?.();
 			statusUnsubscribe?.();
+			releaseAllJobWatches();
 			sessionUnsubscribe = null;
 			workspaceUnsubscribe = null;
 			statusUnsubscribe = null;
@@ -665,6 +748,20 @@ function apply(ctx) {
 			} catch {
 				statusUnsubscribe = null;
 			}
+		}
+		const nextJobs = optionalService("jobs");
+		if (nextJobs !== jobs) {
+			jobsUnsubscribe?.();
+			jobsUnsubscribe = null;
+			releaseAllJobWatches();
+			jobs = nextJobs ?? null;
+			lastJobsSig = jobsLiveSignature(jobsRowsOf());
+			try {
+				jobsUnsubscribe = jobs?.state?.subscribe?.(handleJobsChange) ?? null;
+			} catch {
+				jobsUnsubscribe = null;
+			}
+			queueSync();
 		}
 	}
 
@@ -1225,17 +1322,17 @@ function apply(ctx) {
 				const wsText = entry.workspaceTitle ?? "";
 				if (item.ws.textContent !== wsText) item.ws.textContent = wsText;
 				item.ws.hidden = wsText === "";
-				const unread = tone === "completed" ? entry.unread === true : null;
-				if (unread === null) {
-					item.el.removeAttribute("data-unread");
-					item.state.hidden = true;
-					if (item.state.textContent !== "") item.state.textContent = "";
+				let stateText = "";
+				if (tone === "completed") {
+					stateText = entry.unread === true ? "未读" : "已读";
+					item.el.toggleAttribute("data-unread", entry.unread === true);
 				} else {
-					item.el.toggleAttribute("data-unread", unread);
-					const stateText = unread ? "未读" : "已读";
-					if (item.state.textContent !== stateText) item.state.textContent = stateText;
-					item.state.hidden = false;
+					item.el.removeAttribute("data-unread");
+					if (tone === "interaction" && entry.pendingKind === "subagent") stateText = "子代理待交互";
+					else if (tone === "running") stateText = activeBackgroundText(entry);
 				}
+				if (item.state.textContent !== stateText) item.state.textContent = stateText;
+				item.state.hidden = stateText === "";
 				const ref = rec.items.children[index] ?? null;
 				if (ref !== item.el) rec.items.insertBefore(item.el, ref);
 			});
@@ -1421,27 +1518,49 @@ function apply(ctx) {
 		return { el: item, name, meta };
 	}
 
+	function activeBackgroundText(entry) {
+		const parts = [];
+		const liveJobs = Number(entry?.liveJobCount) || 0;
+		const activeSubagents = Number(entry?.activeSubagentCount) || 0;
+		if (liveJobs > 0) parts.push(`后台任务 ${liveJobs}`);
+		if (activeSubagents > 0) parts.push(`子代理 ${activeSubagents}`);
+		return parts.join(" · ");
+	}
+
+	function sideRunStateText(entry) {
+		if (entry?.kind === "running") {
+			const background = activeBackgroundText(entry);
+			return background === "" ? "运行中" : `运行中 · ${background}`;
+		}
+		if (entry?.kind === "awaiting") {
+			if (entry.waitClass === "blocked") return entry.pendingKind === "subagent" ? "子代理待交互" : "等待交互";
+			if (entry.waitClass === "done") return entry.unread === true ? "未读" : "已读";
+			if (entry.waitClass === "error") return entry.unread === true ? "出错未读" : "已读";
+		}
+		return "";
+	}
+
 	function sideRunEntriesOf(active) {
 		const out = [];
 		for (const entry of Array.isArray(active) ? active : []) {
 			if (entry === null || entry === undefined || entry.parentId !== null) continue;
 			if (entry.kind === "running") {
-				out.push({ entry, tone: "running", state: "运行中" });
+				out.push({ entry, tone: "running", state: sideRunStateText(entry) });
 				continue;
 			}
 			if (entry.kind !== "awaiting") continue;
 			if (entry.waitClass === "blocked") {
-				out.push({ entry, tone: "blocked", state: "等待交互" });
+				out.push({ entry, tone: "blocked", state: sideRunStateText(entry) });
 				continue;
 			}
 			if (entry.waitClass === "done") {
 				if (entry.unread === true || sideRunAutoReadIds.has(String(entry.id))) {
-					out.push({ entry, tone: "done", state: entry.unread === true ? "未读" : "已读" });
+					out.push({ entry, tone: "done", state: sideRunStateText(entry) });
 				}
 				continue;
 			}
 			if (entry.waitClass === "error" && (entry.unread === true || sideRunAutoReadIds.has(String(entry.id)))) {
-				out.push({ entry, tone: "error", state: entry.unread === true ? "出错未读" : "已读" });
+				out.push({ entry, tone: "error", state: sideRunStateText(entry) });
 			}
 		}
 		return out;
@@ -1583,6 +1702,7 @@ function apply(ctx) {
 		const workspaceItems = workspaceSnapshot?.items ?? [];
 		const archivedIds = workspaceSnapshot?.archivedSessionIds ?? [];
 		const currentId = currentIdOf(rawSnapshot);
+		syncJobWatches(rawSnapshot, archivedIds);
 		pruneClientState(rawSnapshot);
 		syncSideRunAutoReadOnSwitch(currentId);
 		const active = buildEntries({
@@ -1591,6 +1711,7 @@ function apply(ctx) {
 			completions: completeAcksById,
 			archivedIds,
 			currentId,
+			jobsBySession: jobsRowsOf(),
 		});
 		doneEntriesById.clear();
 		sideEntriesById.clear();
@@ -1629,7 +1750,9 @@ function apply(ctx) {
 	function maintenanceTick() {
 		if (disposed || document.hidden === true) return;
 		installServiceSubscriptions();
-		pruneClientState(getSnapshot(sessions, "list"));
+		const snapshot = getSnapshot(sessions, "list");
+		syncJobWatches(snapshot, getSnapshot(workspaces, "list")?.archivedSessionIds ?? []);
+		pruneClientState(snapshot);
 		repairDom();
 		if (typeof window.EventSource === "function" && (acksSource === null || acksSource.readyState === 2)) {
 			connectAcksStream();
@@ -1658,12 +1781,17 @@ function apply(ctx) {
 		sessionUnsubscribe?.();
 		workspaceUnsubscribe?.();
 		statusUnsubscribe?.();
+		jobsUnsubscribe?.();
 		configUnsubscribe?.();
 		sessionUnsubscribe = null;
 		workspaceUnsubscribe = null;
 		statusUnsubscribe = null;
+		jobsUnsubscribe = null;
 		configUnsubscribe = null;
 		configController = null;
+		releaseAllJobWatches();
+		jobs = null;
+		lastJobsSig = "";
 		try {
 			paneSettingsDisposer?.();
 		} catch {}
