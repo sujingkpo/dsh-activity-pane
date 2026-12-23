@@ -87,7 +87,7 @@ const TOP_THRESHOLD = 200;
 /** 面板停靠位置配置的 localStorage 持久化键（left/right 切换）。 */
 const POSITION_STORAGE_KEY = "dsh-activity-pane:position";
 /** 「启用活动会话窗格」配置的 localStorage 持久化键：false 时窗格整段不建立
- *  （左右两列都不出现），只保留宿主侧栏角标与 Ctrl+Tab 快捷切换。
+ *  （左右两列都不出现），只保留宿主侧栏角标与内嵌执行列表。
  *  键名沿用早期「右栏停靠开关」的字符串：那次实验性写入可能已经落在用户浏览器里，
  *  改名会让旧值变成孤儿键；语义按新口径解释（false = 窗格停用）。 */
 const PANE_ENABLED_STORAGE_KEY = "dsh-activity-pane:dock-enabled";
@@ -100,6 +100,9 @@ const RECENT_COLLAPSED_STORAGE_KEY = "dsh-activity-pane:recent-collapsed";
 /** 「交互提醒自动弹出」配置的 localStorage 持久化键（缺省开启）：需要交互的会话
  *  阻塞等待满 INTERACTION_PROMPT_DELAY_MS 仍无人应答时，自动浮出提醒浮层。 */
 const INTERACTION_PROMPT_STORAGE_KEY = "dsh-activity-pane:interaction-prompt";
+/** 「左侧活动会话入口」配置的 localStorage 持久化键（缺省开启）：false 时宿主左侧栏
+ *  不再显示本插件的「活动会话」面板行，角标弹窗也无入口；窗格与内嵌执行列表不受影响。 */
+const SIDEBAR_ENTRY_STORAGE_KEY = "dsh-activity-pane:sidebar-entry-enabled";
 /** 宿主右侧栏 tab 的注册 id 与 kind：同 id 二次注册会抛错，故取全局唯一常量。 */
 const RIGHT_TAB_ID = "dsh-activity-pane";
 /** 插件页「本包配置」槽：宿主按包名派发（插件包详情页派发该槽时以包名作 key），
@@ -128,6 +131,17 @@ const FOCUS_HANDOFF_MS = 800;
 const BADGE_PANEL_ID = "dsh-activity-pane";
 /** 宿主侧栏「活动会话」面板行/页面 id 与右栏 tab 的 kind 共用同一身份常量。 */
 const BADGE_ROW_ORDER = 5;
+/** 宿主侧栏「自动化任务」面板行的各语言标签：内嵌执行列表要插在该行之后。 */
+const SCHEDULE_PANEL_LABELS = new Set([
+	"自动化任务",
+	"Automation tasks",
+	"自動化タスク",
+	"Tareas de automatización",
+	"Tâches d'automatisation",
+	"Automatisierungsaufgaben",
+	"Задачи автоматизации",
+	"Tarefas de automação",
+]);
 /** 右栏 tab 打开请求的启动竞态重试：最多 RIGHT_TAB_RETRY_MAX 次、间隔
  *  RIGHT_TAB_RETRY_MS（约 1.5s 窗口）。窗口外永不重试——持续重试会让用户
  *  手动关闭的 tab 被反复重新打开。 */
@@ -135,12 +149,12 @@ const RIGHT_TAB_RETRY_MAX = 5;
 const RIGHT_TAB_RETRY_MS = 300;
 /** 面板内配置弹层的开关按钮 class。 */
 const SETTINGS_BTN_CLASS = "dap-settings";
-/** 四项新增呈现的缺省值。position/recentHidden/paneEnabled 等价于既有行为；
+/** 呈现与入口相关配置的缺省值。position/recentHidden/paneEnabled 等价于既有行为；
  *  recentCollapsible 按东家 2026-10-14 反馈改为默认开启——「最近历史」段头默认即
  *  折叠开关，折叠能力本身不再需要配置才可用（配置项仍可关掉它）。
  *  paneEnabled=false 是**窗格总开关**（东家 2026-11-12：「停用之后连左侧也不出现，
  *  并且可以在插件设置中设置打开」）：窗格在任何停靠面都不建立，右栏接线（react 探测、
- *  tab 类型与正文席位注册）同样整段跳过；宿主侧栏三状态角标与 Ctrl+Tab 快捷切换
+ *  tab 类型与正文席位注册）同样整段跳过；宿主侧栏三状态角标与内嵌执行列表
  *  照常工作（两者都与窗格无关，是停用后仍能回到插件的入口）。 */
 const PANE_OPTION_DEFAULTS = Object.freeze({
 	position: "left",
@@ -149,6 +163,9 @@ const PANE_OPTION_DEFAULTS = Object.freeze({
 	recentCollapsible: true,
 	// 交互提醒浮层：需要交互满 30 秒无人应答时自动浮出（东家 2026-11-26 需求）。
 	interactionPrompt: true,
+	// 左侧「活动会话」入口行（sidebar.panellist）：缺省显示，关闭后仍可从窗格设置或
+	// 宿主插件页重新打开。
+	sidebarEntryEnabled: true,
 });
 
 
@@ -2084,6 +2101,141 @@ body:not([data-ds-dark-theme]) [data-dsh-activity-pane] .dap-repo:focus-visible 
   background: var(--dsw-alias-bg-layer-3, #eceef1);
 }
 
+/* ---- 左侧栏内嵌「正在执行」会话列表 ----
+   宿主侧栏面板行之下没有可用的内容槽位，故直接挂到面板列表 nav 内、自动化任务行之后。
+   视觉沿用侧栏行高与圆角；折叠为窄栏时整块隐藏（宿主 frame 带 data-sidebar-collapsed）。 */
+.dap-side-run {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  margin: 2px 0 0;
+  padding: 6px 0 0;
+  border-top: 1px solid color-mix(in srgb, currentColor 8%, transparent);
+  color: var(--dsw-alias-label-secondary, color-mix(in srgb, currentColor 72%, transparent));
+  font-size: 12px;
+  user-select: none;
+}
+.dap-side-run[hidden] { display: none; }
+[data-sidebar-collapsed] .dap-side-run { display: none; }
+.dap-side-run-head {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 2px 12px 4px;
+  font-size: 11px;
+  font-weight: 600;
+  letter-spacing: 0.04em;
+  color: var(--dsw-alias-label-tertiary, color-mix(in srgb, currentColor 58%, transparent));
+}
+.dap-side-run-count {
+  min-width: 16px;
+  padding: 0 5px;
+  border-radius: 8px;
+  background: color-mix(in srgb, currentColor 10%, transparent);
+  font-variant-numeric: tabular-nums;
+  text-align: center;
+}
+.dap-side-run-list {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+.dap-side-run-item {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  width: 100%;
+  min-width: 0;
+  padding: 6px 12px;
+  border: 0;
+  border-radius: var(--dsw-radius-md, 8px);
+  background: transparent;
+  color: inherit;
+  font: inherit;
+  text-align: left;
+  cursor: pointer;
+}
+.dap-side-run-item:hover,
+.dap-side-run-item:focus-visible {
+  background: var(--dsw-alias-interactive-bg-hover, color-mix(in srgb, currentColor 9%, transparent));
+}
+.dap-side-run-item:focus-visible {
+  outline: 2px solid var(--dsw-alias-state-business-primary, #65a0ff);
+  outline-offset: -2px;
+}
+.dap-side-run-dot {
+  flex: none;
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: #65a0ff;
+}
+.dap-side-run-item[data-tone="blocked"] .dap-side-run-dot { background: #d8a12a; }
+.dap-side-run-item[data-tone="done"] .dap-side-run-dot { background: #3fbf7f; }
+.dap-side-run-item[data-tone="error"] .dap-side-run-dot { background: #e5534b; }
+@keyframes dap-side-run-breathe {
+  0%, 100% { transform: scale(1); }
+  50% { transform: scale(1.4); }
+}
+@keyframes dap-side-run-alert {
+  0%, 100% { transform: scale(1); }
+  50% { transform: scale(1.5); }
+}
+@keyframes dap-side-run-unread {
+  0%, 100% { transform: scale(1.1); }
+  50% { transform: scale(1.6); }
+}
+/* 左侧执行列表状态点动效：运行中蓝点慢呼吸，需要交互金点更快的提醒脉冲，
+   完成/出错未读点沿用较慢的呼吸节奏；全部只做点自身的缩放，不改变颜色/亮度/透明度，
+   也不加外环。 */
+.dap-side-run-item[data-tone="running"] .dap-side-run-dot {
+  animation: dap-side-run-breathe 2.2s ease-in-out infinite;
+}
+.dap-side-run-item[data-tone="blocked"] .dap-side-run-dot {
+  animation: dap-side-run-alert 1.2s ease-in-out infinite;
+}
+.dap-side-run-item[data-tone="done"]:not([data-read="true"]) .dap-side-run-dot {
+  animation: dap-side-run-unread 2.4s ease-in-out infinite;
+}
+.dap-side-run-item[data-tone="error"]:not([data-read="true"]) .dap-side-run-dot {
+  animation: dap-side-run-unread 2.4s ease-in-out infinite;
+}
+/* 自动已读后保留在列表中的条目：未读状态点换成中性灰并停止呼吸，不再沿用完成/出错的未读色。 */
+.dap-side-run-item[data-read="true"] .dap-side-run-dot {
+  background: color-mix(in srgb, currentColor 32%, transparent);
+  animation: none;
+}
+@media (prefers-reduced-motion: reduce) {
+  .dap-side-run-dot { animation: none !important; }
+  .dap-side-run-item[data-tone="done"]:not([data-read="true"]) .dap-side-run-dot,
+  .dap-side-run-item[data-tone="error"]:not([data-read="true"]) .dap-side-run-dot {
+    transform: scale(1.25);
+  }
+}
+.dap-side-run-texts {
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+  min-width: 0;
+  flex: 1 1 auto;
+}
+.dap-side-run-name {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: var(--dsw-alias-label-primary, inherit);
+  font-size: 13px;
+  line-height: 18px;
+}
+.dap-side-run-meta {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-size: 11px;
+  line-height: 15px;
+  color: var(--dsw-alias-label-tertiary, color-mix(in srgb, currentColor 55%, transparent));
+}
+
 `;
 
 function getSnapshot(service, key) {
@@ -2353,10 +2505,10 @@ function apply(ctx) {
 	/** 卡片显示档位（full/medium/compact）：启动时从 localStorage 恢复，切换实时更新，
 	 *  重挂载后保留（R-01-021/AC-06）。 */
 	let densityLevel = readStoredDensity();
-	// ---- 新增呈现配置（面板位置 / 隐藏最近历史 / 最近历史可折叠）----
+	// ---- 新增呈现与入口配置（面板位置 / 隐藏最近历史 / 最近历史可折叠 / 左侧入口开关）----
 	// 双通道：宿主设置服务（dsh-settings 的 configForms，命名空间 = profile 补丁条目 id）
 	// 优先；服务缺席（无 ui-settings 的部署）或字段未表态时回落 localStorage；两者皆
-	// 不可用取缺省值。三项缺省值全部等价于既有行为，默认配置下呈现不变。
+	// 不可用取缺省值。新增缺省值全部等价于既有行为（入口开关默认开启），默认配置下呈现不变。
 	let configController = null;
 	let configUnsubscribe = null;
 	let hostConfigValue = null;
@@ -2367,6 +2519,7 @@ function apply(ctx) {
 		recentHidden: readStoredBool(RECENT_HIDDEN_STORAGE_KEY, PANE_OPTION_DEFAULTS.recentHidden),
 		recentCollapsible: readStoredBool(RECENT_COLLAPSIBLE_STORAGE_KEY, PANE_OPTION_DEFAULTS.recentCollapsible),
 		interactionPrompt: readStoredBool(INTERACTION_PROMPT_STORAGE_KEY, PANE_OPTION_DEFAULTS.interactionPrompt),
+		sidebarEntryEnabled: readStoredBool(SIDEBAR_ENTRY_STORAGE_KEY, PANE_OPTION_DEFAULTS.sidebarEntryEnabled),
 		recentCollapsed: readStoredBool(RECENT_COLLAPSED_STORAGE_KEY, false),
 	};
 	let rightTabDisposer = null;
@@ -2404,7 +2557,7 @@ function apply(ctx) {
 	 *  条目已不在分区/进入时刻不可得时不动游标。写盘后驱动一轮渲染更新未读标记。 */
 	function markDoneRead(sessionId) {
 		const id = String(sessionId);
-		const entry = doneEntriesById.get(id);
+		const entry = doneEntriesById.get(id) ?? sideEntriesById.get(id);
 		if (entry === undefined) return;
 		if (!advanceDoneReadCursor(id, entry)) return;
 		writeDoneReadLedger(doneReadById);
@@ -2426,41 +2579,27 @@ function apply(ctx) {
 		queueSync();
 	}
 
-	/** 工作区联动已读的上一次当前会话（R-01-026/AC-15）：只在「当前会话发生切换」时推进
-	 *  已读游标。首次观测到的当前会话只登记基线——页面刷新/重连后外壳自动落到某个会话
-	 *  并不是用户去看过它，据此清未读会把真正的未读悄悄抹掉。 */
-	let lastLinkedCurrentId = "";
-	let linkedCurrentSeen = false;
-	/** 待结算的联动已读目标（sessionId → 切换时刻）：切到某会话的那一刻，它的完成提醒记录
-	 *  可能还没随 ack 通道到达（首屏立刻点击、SSE 尚在连接），本帧「已完成」分区里没有它。
-	 *  这类目标留在待结算表里，等条目出现的下一帧再推进游标——记录到达本身会经 ack SSE
-	 *  推送触发渲染，故不另起定时器重试；超窗（下条常量）即丢弃，不至于无限累积。 */
+	/** 待结算的联动已读目标（sessionId → 最近一次确认时刻）：当前会话聚焦时其完成/错误
+	 *  提醒记录可能还没随 ack 通道到达（首屏、SSE 尚在连接），本帧分区里没有它。
+	 *  目标留在待结算表里，等条目出现的下一帧再推进游标——记录到达本身会经 ack SSE
+	 *  推送触发渲染，故不另起定时器重试；超窗即丢弃，不至于无限累积。 */
 	const linkedReadPending = new Map();
 	/** 待结算目标的有效窗：完成提醒记录属于宿主持久事实，正常情况下一次推送内即可到达。 */
 	const LINKED_READ_PENDING_MS = 60_000;
 
-	/** 工作区联动已读（R-01-026/AC-15）：在宿主工作区/会话侧栏点击会话后当前会话随之切换，
-	 *  这次切换与在窗格点卡是同一次「我看过了」，故把该会话的已读游标推进到本帧已完成条目
-	 *  的进入时刻（与 markDoneRead 同一枚游标、同一份写盘）。只清未读——不写宿主完成确认
-	 *  账本、不解除完成提醒、不触发会话跳转（R-01-002/AC-05 口径不变）。
-	 *  首次观测到的当前会话只登记基线（刷新后外壳自动落到某会话不算「看过」）。
-	 *  幂等：非切换、或目标不是仍未读的已完成条目时不写盘。
-	 *  @param {Array<object>} done 本帧「已完成」分区条目（unread 已注入）
+	/** 当前会话聚焦自动已读（R-01-026/AC-15）：当前会话视为「我看过了」，每轮渲染都把它
+	 *  加入待结算并推进已读游标（与 markDoneRead 同一枚游标、同一份写盘）；宿主侧栏/工作区
+	 *  切换、页面刷新/重连以及从任务栏激活回前台后落到当前会话同样覆盖。只清未读——不写
+	 *  宿主完成确认账本、不解除完成提醒、不触发会话跳转（R-01-002/AC-05 口径不变）。
+	 *  幂等：条目已读时不写盘。
+	 *  @param {Array<object>} entries 本帧待结算条目（完成分区与侧栏错误条目，unread 已注入）
 	 *  @param {string|null} currentId 本帧当前会话 id（宿主 retainedBy.mainView 口径） */
-	function syncWorkspaceReadLink(done, currentId) {
+	function syncWorkspaceReadLink(entries, currentId) {
 		const id = currentId === null || currentId === undefined ? "" : String(currentId);
-		if (!linkedCurrentSeen) {
-			linkedCurrentSeen = true;
-			lastLinkedCurrentId = id;
-			return;
-		}
-		if (id !== lastLinkedCurrentId) {
-			lastLinkedCurrentId = id;
-			if (id !== "") linkedReadPending.set(id, Date.now());
-		}
+		if (id !== "") linkedReadPending.set(id, Date.now());
 		if (linkedReadPending.size === 0) return;
 		const byId = new Map();
-		for (const entry of done) byId.set(String(entry?.id), entry);
+		for (const entry of entries) byId.set(String(entry?.id), entry);
 		let changed = false;
 		for (const [pendingId, at] of [...linkedReadPending]) {
 			const entry = byId.get(pendingId) ?? null;
@@ -2470,9 +2609,14 @@ function apply(ctx) {
 				continue;
 			}
 			linkedReadPending.delete(pendingId);
-			// 已读条目无须写盘：避免每次会话切换都刷一遍 localStorage。
+			// 已读条目无须写盘：避免每次渲染都刷一遍 localStorage。
 			if (entry.unread !== true) continue;
-			if (advanceDoneReadCursor(pendingId, entry)) changed = true;
+			if (advanceDoneReadCursor(pendingId, entry)) {
+				changed = true;
+				// 自动已读的条目不立刻从左侧列表消失：记入保留集合，下一次切换会话时清理；
+				// 未读点变灰、停止呼吸（点击条目则直接移除，见列表点击处理）。
+				if (entry.parentId === null && pendingId === id) sideRunAutoReadIds.add(pendingId);
+			}
 		}
 		if (changed) writeDoneReadLedger(doneReadById);
 	}
@@ -2494,6 +2638,9 @@ function apply(ctx) {
 	/** 宿主侧栏「运行中 / 需要交互 / 已完成」角标入口行：注册 disposer 与上一次已呈现的
 	 *  计数。上一次计数只用于判定「新增」——强调动画只在计数增加的那一次播放。 */
 	let badgePanelDisposer = null;
+	/** 侧栏入口接线是否已经尝试过：启动时只尝试一次；运行期开关关闭会复位，
+	 *  以便重新打开开关时重新注册（不重复 require / slots 探测）。 */
+	let badgeWiringTried = false;
 	let lastBadgeCounts = null;
 	/** 角标面去重键（计数三元组 + 三组明细 id）：另起一路，不与窗格渲染签名共用（R-01-026/AC-03）。 */
 	let lastBadgeSig = "";
@@ -2502,6 +2649,9 @@ function apply(ctx) {
 	/** 本帧「已完成」分区条目索引（sessionId → entry）：点击已读时取当时的进入时刻，
 	 *  避免在事件回调里重跑一遍 buildEntries 派生。 */
 	const doneEntriesById = new Map();
+	/** 侧栏执行列表的已读条目索引（sessionId → entry）：含完成提醒与错误提醒；
+	 *  点击侧栏条目时与 doneEntriesById 共用同一枚已读游标。 */
+	const sideEntriesById = new Map();
 
 	/** 可选服务解析：不声明 inject 也能读到的宿主服务（未提供时返回 null）。
 	 *  三项新增功能全部建立在可选宿主能力之上——部署裁剪掉右侧栏/设置插件时，
@@ -2557,6 +2707,9 @@ function apply(ctx) {
 		if (key === "interactionPrompt") {
 			return readStoredBool(INTERACTION_PROMPT_STORAGE_KEY, PANE_OPTION_DEFAULTS.interactionPrompt);
 		}
+		if (key === "sidebarEntryEnabled") {
+			return readStoredBool(SIDEBAR_ENTRY_STORAGE_KEY, PANE_OPTION_DEFAULTS.sidebarEntryEnabled);
+		}
 		return readStoredBool(RECENT_COLLAPSIBLE_STORAGE_KEY, PANE_OPTION_DEFAULTS.recentCollapsible);
 	}
 
@@ -2568,6 +2721,7 @@ function apply(ctx) {
 			recentHidden: effectivePaneOption("recentHidden"),
 			recentCollapsible: effectivePaneOption("recentCollapsible"),
 			interactionPrompt: effectivePaneOption("interactionPrompt"),
+			sidebarEntryEnabled: effectivePaneOption("sidebarEntryEnabled"),
 			recentCollapsed: readStoredBool(RECENT_COLLAPSED_STORAGE_KEY, false),
 		};
 	}
@@ -2911,6 +3065,8 @@ function apply(ctx) {
 		// 计数签名，放在去重之后永远不会触发。这里每轮渲染都会走到（1 秒时钟 / 推送）。
 		maybeAutoOpenInteractionPrompt(badgeEntries.interaction, Date.now());
 		if (interactionPromptOpen) renderInteractionPrompt();
+		// 左侧栏内嵌执行列表：与角标同一轮派生结果，窗格缺席/停用时照常推进。
+		syncSidebarExecutionList(active);
 		// 完成提醒条目同时进 doneEntriesById（R-01-026/AC-12）：弹窗/角标点击也要能把
 		// 已读游标推进到条目进入时刻，而这条路径不经过窗格渲染循环——窗格被关闭、宿主
 		// 布局缺失时仍然成立。同一对象重复登记（窗格路径也写同一 map）是幂等的。
@@ -3562,6 +3718,8 @@ function apply(ctx) {
 	/** 三状态角标接线（可选）：在宿主侧栏注册一行入口（sidebar.panellist，
 	 *  行内 glyph 承载整行点击 → 弹窗）。宿主未提供 slots / react 时整段跳过。 */
 	function connectStatusBadges() {
+		if (badgePanelDisposer !== null || badgeWiringTried) return;
+		badgeWiringTried = true;
 		const slots = optionalService("slots");
 		if (!slots) return;
 		try {
@@ -3582,27 +3740,250 @@ function apply(ctx) {
 		// 成对挂摘（不在 document 上拦点击——本仓库禁止，scripts/check.mjs 有断言）。
 	}
 
-	// ---- 快捷会话切换（新增功能，R-01-028）----
-	// 实现整体在 src/quick-switch.mjs（createQuickSwitch），此处只做依赖注入与生命周期
-	// 接线：上游合并改动 client.mjs 时不与实现段相邻冲突（C-108 后继）。热键与浮层口径
-	// 见该文件头注：候选取本帧既有派生结果，不为浮层发起任何日志读取（档位资源纪律，
-	// DOMAIN.md:127-131）；常态不占宿主任何槽位，标题行与面包屑零改变。
-	/** 快捷切换器实例（惰性构造）：依赖以取值器注入，不缓存服务引用。 */
-	let quickSwitch = null;
+	/** 按「左侧活动会话入口」配置注册或注销宿主侧栏行。关闭时同时收起已打开的角标
+	 *  弹窗；入口行注销后内嵌执行列表自动回退到「自动化任务」行之后定位。 */
+	function syncSidebarEntryVisibility() {
+		if (paneOptions.sidebarEntryEnabled === false) {
+			if (badgeModalOpen) setBadgeModalOpen(false);
+			if (badgePanelDisposer !== null) {
+				try {
+					badgePanelDisposer();
+				} catch {}
+				badgePanelDisposer = null;
+			}
+			badgeWiringTried = false;
+			return;
+		}
+		if (badgePanelDisposer === null) connectStatusBadges();
+	}
 
-	/** 取（或首次构造）快捷切换器实例。依赖全部现取：sessions 服务代际会变、
-	 *  sessionDetailsById 是本函数之后的 const（TDZ）、disposed 是可变状态。 */
-	function quickSwitchOf() {
-		if (quickSwitch !== null) return quickSwitch;
-		quickSwitch = createQuickSwitch({
-			getSessionDetails: () => sessionDetailsById,
-			isDisposed: () => disposed,
-			switchCandidates,
-			resolveWorkspaceColors,
-			makeEl,
-			openSessionFromBadge,
+	// ---- 左侧栏内嵌「正在执行」会话列表 ----
+	// 宿主侧栏没有面板行之下的自定义内容槽，故直接向侧栏面板列表 nav 注入一段常驻列表
+	// （插在「自动化任务」行之后）。列表只收主会话：运行中、等待交互、已完成未读、出错未读；
+	// 完成/错误条目沿用「已完成」分区的已读游标：点击列表条目即自动已读并直接从列表移除；
+	// 当前会话聚焦（含任务栏激活回前台、刷新/重连后当前会话、停留期间产生完成/出错）时
+	// 自动已读，但条目以「已读」态（中性灰点、停止呼吸）继续留在列表，直到下一次切换会话
+	// 才移除——避免自动已读把正在执行列表直接清空。
+	let sideRunEl = null;
+	let sideRunCountEl = null;
+	let sideRunListEl = null;
+	const sideRunItems = new Map();
+	let sideRunSig = "";
+	let sideRunNavObserver = null;
+	let sideRunObservedNav = null;
+	/** 因「当前会话聚焦」被自动已读、但仍在列表中保留为「已读」的会话 id。
+	 *  点击该条目时直接移除；下一次切换会话时统一清理。 */
+	const sideRunAutoReadIds = new Set();
+	let sideRunAutoReadLastCurrentId = null;
+	let sideRunAutoReadSeen = false;
+
+	/** 跟随会话切换清理自动已读保留项：进入当前会话的那一次切换保留其条目，
+	 *  此后切换到别的会话即移除；首次观测只登记基线。 */
+	function syncSideRunAutoReadOnSwitch(currentId) {
+		const id = currentId === null || currentId === undefined ? "" : String(currentId);
+		if (!sideRunAutoReadSeen) {
+			sideRunAutoReadSeen = true;
+			sideRunAutoReadLastCurrentId = id;
+			return;
+		}
+		if (id === sideRunAutoReadLastCurrentId) return;
+		sideRunAutoReadLastCurrentId = id;
+		for (const keepId of [...sideRunAutoReadIds]) {
+			if (keepId !== id) sideRunAutoReadIds.delete(keepId);
+		}
+	}
+
+	/** 定位宿主左侧栏的面板列表 nav：优先以本插件「活动会话」行的 glyph 为锚，
+	 *  找不到时回退到含「自动化任务」面板行的 nav。 */
+	function findSidebarNav() {
+		const glyph = document.querySelector(".dap-badge-glyph");
+		const viaGlyph = glyph?.closest?.("nav") ?? null;
+		if (viaGlyph !== null) return viaGlyph;
+		for (const nav of document.querySelectorAll("nav")) {
+			for (const button of nav.querySelectorAll("button")) {
+				const label = (button.getAttribute("aria-label") ?? button.textContent ?? "").trim();
+				if (SCHEDULE_PANEL_LABELS.has(label)) return nav;
+			}
+		}
+		return null;
+	}
+
+	/** 在侧栏 nav 中找「自动化任务」面板行按钮（各语言标签见 SCHEDULE_PANEL_LABELS）。 */
+	function findScheduleRow(nav) {
+		for (const button of nav.querySelectorAll("button")) {
+			const label = (button.getAttribute("aria-label") ?? button.textContent ?? "").trim();
+			if (SCHEDULE_PANEL_LABELS.has(label)) return button;
+		}
+		return null;
+	}
+
+	/** 观察侧栏 nav 的直接子节点变化：宿主重渲染可能移除本列表或替换面板行，
+	 *  下一轮渲染会重新定位并放回（本函数自身插入也会触发一次，幂等）。 */
+	function observeSideRunNav(nav) {
+		if (sideRunObservedNav === nav) return;
+		sideRunNavObserver?.disconnect();
+		sideRunObservedNav = nav;
+		if (nav === null) {
+			sideRunNavObserver = null;
+			return;
+		}
+		sideRunNavObserver = new MutationObserver(() => {
+			if (!disposed) queueSync();
 		});
-		return quickSwitch;
+		sideRunNavObserver.observe(nav, { childList: true });
+	}
+
+	/** 惰性创建内嵌列表骨架（标题 + 计数 + 列表容器），节点常驻跨轮复用。 */
+	function ensureSideRunSection() {
+		if (sideRunEl !== null) return sideRunEl;
+		const section = document.createElement("section");
+		section.className = "dap-side-run";
+		section.setAttribute("aria-label", "正在执行的会话");
+		const head = document.createElement("div");
+		head.className = "dap-side-run-head";
+		const title = document.createElement("span");
+		title.className = "dap-side-run-title";
+		title.textContent = "正在执行";
+		const count = document.createElement("span");
+		count.className = "dap-side-run-count";
+		head.append(title, count);
+		const list = document.createElement("div");
+		list.className = "dap-side-run-list";
+		section.append(head, list);
+		sideRunEl = section;
+		sideRunCountEl = count;
+		sideRunListEl = list;
+		return section;
+	}
+
+	/** 把内嵌列表放到「自动化任务」行之后；该行不在（被取消固定）时退回本插件入口行之后。 */
+	function placeSideRunSection(nav, section) {
+		const scheduleButton = findScheduleRow(nav);
+		const scheduleAnchor = scheduleButton?.parentElement ?? scheduleButton;
+		if (scheduleAnchor !== null && scheduleAnchor !== undefined && scheduleAnchor.parentElement === nav) {
+			if (section.parentElement !== nav || section.previousElementSibling !== scheduleAnchor) {
+				nav.insertBefore(section, scheduleAnchor.nextSibling);
+			}
+			return;
+		}
+		const badgeButton = nav.querySelector(".dap-badge-glyph")?.closest("button") ?? null;
+		const badgeAnchor = badgeButton?.parentElement ?? badgeButton;
+		if (badgeAnchor !== null && badgeAnchor !== undefined && badgeAnchor.parentElement === nav) {
+			if (section.parentElement !== nav || section.previousElementSibling !== badgeAnchor) {
+				nav.insertBefore(section, badgeAnchor.nextSibling);
+			}
+			return;
+		}
+		if (section.parentElement !== nav) nav.appendChild(section);
+	}
+
+	/** 侧栏列表条目行（复用单元）：状态点 + 标题 + 元信息（工作区 · 状态）。 */
+	function makeSideRunItem() {
+		const item = document.createElement("button");
+		item.type = "button";
+		item.className = "dap-side-run-item";
+		const dot = document.createElement("span");
+		dot.className = "dap-side-run-dot";
+		const texts = document.createElement("span");
+		texts.className = "dap-side-run-texts";
+		const name = document.createElement("span");
+		name.className = "dap-side-run-name";
+		const meta = document.createElement("span");
+		meta.className = "dap-side-run-meta";
+		texts.append(name, meta);
+		item.append(dot, texts);
+		return { el: item, name, meta };
+	}
+
+	/** 由活动条目派生侧栏列表：只收主会话，运行中/等待交互常显；完成与出错只在未读时保留。 */
+	function sideRunEntriesOf(active) {
+		const out = [];
+		for (const entry of Array.isArray(active) ? active : []) {
+			if (entry === null || entry === undefined || entry.parentId !== null) continue;
+			if (entry.kind === "running") {
+				out.push({ entry, tone: "running", state: "运行中" });
+				continue;
+			}
+			if (entry.kind !== "awaiting") continue;
+			if (entry.waitClass === "blocked") {
+				out.push({ entry, tone: "blocked", state: "等待交互" });
+				continue;
+			}
+			if (entry.waitClass === "done") {
+				if (entry.unread === true || sideRunAutoReadIds.has(String(entry.id))) {
+					out.push({ entry, tone: "done", state: entry.unread === true ? "未读" : "已读" });
+				}
+				continue;
+			}
+			if (entry.waitClass === "error" && (entry.unread === true || sideRunAutoReadIds.has(String(entry.id)))) {
+				out.push({ entry, tone: "error", state: entry.unread === true ? "出错未读" : "已读" });
+			}
+		}
+		return out;
+	}
+
+	/** 同步左侧栏内嵌执行列表：定位 nav、放回列表节点、增量更新条目行。 */
+	function syncSidebarExecutionList(active) {
+		if (disposed) return;
+		const entries = sideRunEntriesOf(active);
+		const nav = findSidebarNav();
+		if (nav === null) {
+			observeSideRunNav(null);
+			if (sideRunEl !== null) sideRunEl.remove();
+			return;
+		}
+		observeSideRunNav(nav);
+		const section = ensureSideRunSection();
+		placeSideRunSection(nav, section);
+		section.hidden = entries.length === 0;
+		if (entries.length === 0) {
+			for (const item of sideRunItems.values()) item.el.remove();
+			sideRunItems.clear();
+			sideRunSig = "";
+			return;
+		}
+		const sig = JSON.stringify(entries.map(({ entry, tone, state }) => [
+			String(entry.id),
+			tone,
+			entry.title ?? "",
+			entry.workspaceTitle ?? "",
+			state,
+		]));
+		if (sig === sideRunSig) return;
+		sideRunSig = sig;
+		if (sideRunCountEl !== null) sideRunCountEl.textContent = String(entries.length);
+		const live = new Set(entries.map(({ entry }) => String(entry.id)));
+		for (const [key, item] of sideRunItems) {
+			if (live.has(key)) continue;
+			item.el.remove();
+			sideRunItems.delete(key);
+		}
+		entries.forEach(({ entry, tone, state }, index) => {
+			const key = String(entry.id);
+			let item = sideRunItems.get(key);
+			if (item === undefined) {
+				item = makeSideRunItem();
+				sideRunItems.set(key, item);
+				item.el.addEventListener("click", () => {
+					// 点击列表条目即自动已读并直接从列表移除；已被自动已读而保留的条目
+					// 也在此直接移除（不等下一次切换会话）。
+					sideRunAutoReadIds.delete(key);
+					openSessionFromBadge(key);
+				});
+			}
+			item.el.dataset.tone = tone;
+			// 已读保留条目不再呼吸，未读点换成中性灰（见样式）。
+			item.el.dataset.read = entry.unread === false ? "true" : "false";
+			const titleText = entry.title ?? key;
+			if (item.name.textContent !== titleText) item.name.textContent = titleText;
+			const metaText = [entry.workspaceTitle ?? "", state].filter((part) => part !== "").join(" · ");
+			if (item.meta.textContent !== metaText) item.meta.textContent = metaText;
+			item.meta.hidden = metaText === "";
+			const labelText = metaText === "" ? titleText : `${titleText}（${metaText}）`;
+			if (item.el.getAttribute("aria-label") !== labelText) item.el.setAttribute("aria-label", labelText);
+			const ref = sideRunListEl.children[index] ?? null;
+			if (ref !== item.el) sideRunListEl.insertBefore(item.el, ref);
+		});
 	}
 
 	/** 重读配置通道快照；快照缺失（服务未就绪/命名空间未服务）即回落下一级通道。 */
@@ -3654,14 +4035,15 @@ function apply(ctx) {
 			const unavailable = status === "unavailable";
 			// 值取宿主快照；schema 缺省 true——与 PANE_OPTION_DEFAULTS 同口径。
 			const enabled = typeof snap?.value?.paneEnabled === "boolean" ? snap.value.paneEnabled : true;
+			const sidebarEntryEnabled = typeof snap?.value?.sidebarEntryEnabled === "boolean" ? snap.value.sidebarEntryEnabled : true;
 			const writable = snap?.writable !== false;
 			const editable = !loading && !unavailable && writable && !busy;
-			const onToggle = () => {
+			const onToggle = (field, next) => {
 				if (!editable) return;
 				setBusy(true);
 				setFailure("");
 				Promise.resolve()
-					.then(() => controller.set("paneEnabled", !enabled))
+					.then(() => controller.set(field, next))
 					.then((ok) => {
 						if (ok === false) setFailure("宿主拒绝了本次写入，请稍后重试。");
 					})
@@ -3673,7 +4055,14 @@ function apply(ctx) {
 				: unavailable
 					? "宿主未服务本插件命名空间，开关不可用。"
 					: writable
-						? "关闭后左右两列都不再出现窗格，宿主右侧栏的本插件 tab 与引导页入口一并撤除；宿主侧栏角标与 Ctrl+Tab 快捷切换保留。重新打开后窗格按保存的位置回来。"
+						? "关闭后左右两列都不再出现窗格，宿主右侧栏的本插件 tab 与引导页入口一并撤除；宿主侧栏角标与内嵌执行列表保留。重新打开后窗格按保存的位置回来。"
+						: "当前配置只读（由 profile 补丁锁定），只能在文件里修改。";
+			const entryNote = loading
+				? "正在读取宿主配置…"
+				: unavailable
+					? "宿主未服务本插件命名空间，开关不可用。"
+					: writable
+						? "关闭后宿主左侧栏不再显示「活动会话」入口行（点击该行打开的三状态明细弹窗随之不可从左侧打开）；窗格与内嵌执行列表不受影响。"
 						: "当前配置只读（由 profile 补丁锁定），只能在文件里修改。";
 			return react.createElement(
 				"section",
@@ -3687,12 +4076,25 @@ function apply(ctx) {
 						type: "checkbox",
 						checked: enabled,
 						disabled: !editable,
-						onChange: onToggle,
+						onChange: () => onToggle("paneEnabled", !enabled),
 						"data-pane-setting": "paneEnabled",
 					}),
 					react.createElement("span", null, "启用活动会话窗格"),
 				),
 				react.createElement("p", { className: "dap-settings-card-note" }, note),
+				react.createElement(
+					"label",
+					{ className: "dap-settings-card-row" },
+					react.createElement("input", {
+						type: "checkbox",
+						checked: sidebarEntryEnabled,
+						disabled: !editable,
+						onChange: () => onToggle("sidebarEntryEnabled", !sidebarEntryEnabled),
+						"data-pane-setting": "sidebarEntryEnabled",
+					}),
+					react.createElement("span", null, "显示左侧「活动会话」入口"),
+				),
+				react.createElement("p", { className: "dap-settings-card-note" }, entryNote),
 				failure === "" ? null : react.createElement("p", { className: "dap-settings-card-error", role: "alert" }, failure),
 			);
 		};
@@ -3865,9 +4267,6 @@ function apply(ctx) {
 	const style = document.createElement("style");
 	style.id = STYLE_ID;
 	style.textContent = CSS;
-	// 快捷会话切换器的样式单独维护在 src/quick-switch.mjs（R-01-028）：并入同一
-	// style 元素，卸载仍由既有 style.remove() 一次回收。
-	style.textContent += QUICK_SWITCH_CSS;
 	document.head.appendChild(style);
 
 	// 移动端浮动开关按钮（桌面隐藏见 CSS）：紧凑形骨架——仅计数徽标，无图标与
@@ -5495,7 +5894,7 @@ function apply(ctx) {
 			if (settingsPop === null) return;
 			setSettingsOpen(settingsPop.hidden);
 		};
-		/** 复选框 → 生效配置：四项共用一条写入路径（写双通道后驱动一轮渲染）。 */
+		/** 复选框 → 生效配置：各复选框共用一条写入路径（写双通道后驱动一轮渲染）。 */
 		const onSettingsChange = (event) => {
 			const input = event.target;
 			if (!(input instanceof HTMLInputElement)) return;
@@ -5523,6 +5922,11 @@ function apply(ctx) {
 				writeHostConfig("interactionPrompt", next);
 				// 关掉开关即收回正在显示的浮层，避免「已关闭却还挂着」。
 				if (!next) closeInteractionPrompt();
+			} else if (key === "sidebarEntryEnabled") {
+				const next = input.checked === true;
+				paneOptions = { ...paneOptions, sidebarEntryEnabled: next };
+				writeStoredBool(SIDEBAR_ENTRY_STORAGE_KEY, next);
+				writeHostConfig("sidebarEntryEnabled", next);
 			}
 			syncSettingsControls();
 			queueSync();
@@ -5788,6 +6192,7 @@ function apply(ctx) {
 						<label class="dap-settings-row"><input type="checkbox" data-setting="recentHidden" /><span>隐藏历史区</span></label>
 						<label class="dap-settings-row"><input type="checkbox" data-setting="recentCollapsible" /><span>历史区可折叠</span></label>
 						<label class="dap-settings-row"><input type="checkbox" data-setting="interactionPrompt" /><span>交互提醒自动弹出</span></label>
+						<label class="dap-settings-row"><input type="checkbox" data-setting="sidebarEntryEnabled" /><span>显示左侧活动会话入口</span></label>
 					</div>
 				</div>
 				<div class="dap-scroll">
@@ -7733,10 +8138,23 @@ function apply(ctx) {
 			entry.unread = doneEntryUnread(entry, doneReadById.get(String(entry.id)) ?? null);
 			doneEntriesById.set(String(entry.id), entry);
 		}
-		// 工作区联动已读（R-01-026/AC-15）：当前会话由窗格之外的入口（宿主工作区/会话侧栏、
-		// 其它插件）切换而来时，同样视为「我看过了」——把该会话在本帧「已完成」分区里的
-		// 条目一并转为已读。放在 unread 注入之后执行，条目对象即本帧要渲染的那一份。
-		syncWorkspaceReadLink(done, currentIdOf(snapshot));
+		// 侧栏执行列表的「出错未读」沿用同一枚已读游标：错误提醒没有独立的未读面，只在
+		// 侧栏列表里作为「执行完但未读」的条目保留到用户进入该会话。
+		sideEntriesById.clear();
+		for (const entry of done) sideEntriesById.set(String(entry.id), entry);
+		const sideErrorEntries = [];
+		for (const entry of active) {
+			if (entry.kind !== "awaiting" || entry.waitClass !== "error" || entry.parentId !== null) continue;
+			entry.unread = doneEntryUnread(entry, doneReadById.get(String(entry.id)) ?? null);
+			sideEntriesById.set(String(entry.id), entry);
+			sideErrorEntries.push(entry);
+		}
+		// 工作区联动已读（R-01-026/AC-15）：当前会话聚焦即自动已读——当前 id 每轮都加入待结算，
+		// 切换、刷新/重连、从任务栏激活回前台以及停留期间产生的完成/错误提醒都覆盖。
+		// 自动已读的条目先保留在左侧列表为「已读」（灰点），下一次切换会话时才清理；
+		// 放在 unread 注入之后执行，条目对象即本帧要渲染的那一份。
+		syncSideRunAutoReadOnSwitch(currentIdOf(snapshot));
+		syncWorkspaceReadLink([...done, ...sideErrorEntries], currentIdOf(snapshot));
 		// 轮内订阅仅对"运行中"会话建立（主会话 + 运行中的子代理），保持在运行中的订阅
 		// 数量 == 运行中会话数量（R-02-004/AC-01）；暂停等待的子代理只显示标题。
 		const runLikeIds = new Set(
@@ -8005,18 +8423,6 @@ function apply(ctx) {
 		}
 		// 重试链目标已成为当前会话（他途到达）即取消，避免过期链条拽回会话。
 		cancelStaleOpenRetries({ currentId, activatedId: lastActivatedId });
-		// 快捷会话切换（R-01-028）：候选 = 活动条目里的主会话，分组沿用 buildEntries
-		// 的既有顺序；当前会话单列一组（东家 2026-11-12 反馈后置顶呈现）作为「取消」
-		// 出口（选中即收起不跳转）。第二行只读既有预览，不发起日志读取。当前会话的
-		// 标题取 mainTitle、工作区归属取 workspaceInfoForSession——与卡片同源，
-		// 浮层因而不需要额外数据通道（active 里通常没有空闲的当前会话）。
-		const quickSwitchCurrent = currentIdOf(snapshot);
-		quickSwitchOf().publish(
-			active,
-			quickSwitchCurrent,
-			quickSwitchCurrent === null ? "" : mainTitle(snapshot?.byId ?? {}, quickSwitchCurrent),
-			quickSwitchCurrent === null ? null : workspaceInfoForSession(quickSwitchCurrent, workspaceItems, snapshot?.byId ?? {}),
-		);
 		return { snapshot, listState, workspaceItems, active, activeRest, done, recent, now };
 	}
 
@@ -8028,6 +8434,7 @@ function apply(ctx) {
 		// 新增呈现配置每轮渲染前刷新一次：配置通道快照（若有）与 localStorage 记忆
 		// 合并成一份生效值，随后的停靠面切换与最近历史分支都读它。
 		refreshPaneOptions();
+		syncSidebarEntryVisibility();
 		syncPaneDock();
 		// 运行期重新启用（宿主插件页把 paneEnabled 改回 true）：apply 期因停用而整段跳过的
 		// 右栏接线在这里补做一次。幂等由 connectSidebarRight 内部守卫保证，paneWiringAttempted
@@ -8674,10 +9081,9 @@ function apply(ctx) {
 		// 入口（窗格本身不在屏，弹层里也就没有入口）。
 		connectPaneSettingsSlot();
 		// 宿主侧栏三状态角标（入口行 + 面板正文）：同样软接线，services 缺席即跳过。
-		connectStatusBadges();
-		// 快捷会话切换（R-01-028）：常驻 Ctrl+Tab 热键 + 居中浮层，不占用宿主槽位；
-		// 软接线——热键注册失败不影响窗格既有呈现。
-		quickSwitchOf().connect();
+		// 入口开关默认开启；关闭时不注册，后续经窗格设置或宿主插件页打开时由
+		// render 里的 syncSidebarEntryVisibility 补注册。
+		if (effectivePaneOption("sidebarEntryEnabled") !== false) connectStatusBadges();
 	} catch {
 		rightTabDisposer = null;
 		rightSlotDisposer = null;
@@ -8729,6 +9135,7 @@ function apply(ctx) {
 			badgePanelDisposer?.();
 		} catch {}
 		badgePanelDisposer = null;
+		badgeWiringTried = false;
 		lastBadgeCounts = null;
 		lastBadgeSig = "";
 		// 弹窗回收：摘文档级监听、关闭弹窗并移除其 DOM。入口行的 click 监听挂在
@@ -8747,10 +9154,19 @@ function apply(ctx) {
 		interactionPromptEl = null;
 		interactionPromptItems.clear();
 		interactionPromptBatch = "";
-		// 快捷切换器回收：摘热键与窗口监听、移除浮层 DOM 与复用单元——实现见
-		// src/quick-switch.mjs。
-		quickSwitch?.dispose();
-		quickSwitch = null;
+		// 内嵌执行列表回收：断开侧栏 nav 观察者并移除列表节点与条目复用单元。
+		sideRunNavObserver?.disconnect();
+		sideRunNavObserver = null;
+		sideRunObservedNav = null;
+		sideRunEl?.remove();
+		sideRunEl = null;
+		sideRunCountEl = null;
+		sideRunListEl = null;
+		sideRunItems.clear();
+		sideRunSig = "";
+		sideRunAutoReadIds.clear();
+		sideRunAutoReadLastCurrentId = null;
+		sideRunAutoReadSeen = false;
 		document.removeEventListener("visibilitychange", onConnectionVisibilityResume);
 		window.removeEventListener("pageshow", onConnectionPageShow);
 		completeAcksById.clear();
@@ -8796,6 +9212,7 @@ function apply(ctx) {
 		doneCardsById.clear();
 		prevRenderedDoneIds = new Set();
 		doneEntriesById.clear();
+		sideEntriesById.clear();
 		linkedReadPending.clear();
 		recentCardsById.clear();
 		for (const sessionId of openRetryStates.keys()) cancelOpenRetry(sessionId);

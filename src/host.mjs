@@ -44,7 +44,7 @@ export const inject = ['storageDomain', 'webServer', 'sessionQuery', 'connection
 /** 可配置项（配置通道的 schema 声明，参照 @deepseek-ai/dsh-client-ui-theme 的 Config）：
  *    - paneEnabled：「启用活动会话窗格」——本插件的总开关。false 时窗格 DOM、右栏 tab
  *      类型与正文席位、右栏引导页入口、位置切换入口全部不建立（左右两列都不出现），
- *      宿主侧栏角标与 Ctrl+Tab 快捷切换仍然保留；重新打开只能走宿主「插件」页的设置卡片
+ *      宿主侧栏角标与内嵌执行列表仍然保留；重新打开只能走宿主「插件」页的设置卡片
  *      （插件包自己的 configForms 通道，见 src/client.mjs 的 connectPaneSettingsSlot）。
  *    - position：「面板位置」——'left' 停靠会话区左侧、'right' 呈现于宿主右侧栏；
  *    - recentHidden：「隐藏最近历史」——true 时不呈现历史区整段；
@@ -52,22 +52,25 @@ export const inject = ['storageDomain', 'webServer', 'sessionQuery', 'connection
  *    - interactionPrompt：「交互提醒自动弹出」——需要交互的会话阻塞等待满 30 秒仍无人
  *      应答时自动浮出提醒浮层（东家 2026-11-26）；同一批只弹一次，关掉后直到会话集合
  *      变化才再提醒。浮层无遮罩、不抢焦点；关掉即整段不自动浮出（角标与弹窗不受影响）；
- *    四项均为 .volatile()：改动只更新配置值、不重挂插件，浏览器半侧经 configForms
+ *    - sidebarEntryEnabled：「左侧活动会话入口」——false 时不注册宿主左侧栏的
+ *      「活动会话」入口行（点击打开三状态明细弹窗）；窗格与内嵌执行列表不受影响。
+ *    五项均为 .volatile()：改动只更新配置值、不重挂插件，浏览器半侧经 configForms
  *    订阅即时生效。
  *    默认值（东家 2026-10-14 反馈后确定）：position='left'、recentHidden=false 等价于
  *    原项目行为；recentCollapsible=true ——「最近历史」默认即可折叠，不再需要先配置。
  *    paneEnabled=true 等价于既有行为；置 false 是「彻底停掉窗格成本、只留宿主侧栏
- *    角标与快捷切换」的开关（东家 2026-11-12 需求）。
+ *    角标与内嵌执行列表」的开关（东家 2026-11-12 需求）。
  *    注意这里的默认值必须与 src/client.mjs 的 PANE_OPTION_DEFAULTS 保持一致：schema 的
  *    default 永远参与解码，宿主侧这个默认会覆盖浏览器侧的兜底常量。
  *    .description() 的文案由插件设置页卡片自行消费（宿主不自动渲染表单）。
  *    宿主侧不读取配置值：本插件宿主半只做持久事实与广播，配置由浏览器半消费。 */
 export const Config = schemastery.object({
-	paneEnabled: schemastery.boolean().default(true).volatile().description('启用活动会话窗格：关闭后左右两列都不再出现窗格，宿主右侧栏的本插件 tab 与引导页入口一并撤除；宿主侧栏角标与 Ctrl+Tab 快捷切换保留。重新打开请回到本页。'),
+	paneEnabled: schemastery.boolean().default(true).volatile().description('启用活动会话窗格：关闭后左右两列都不再出现窗格，宿主右侧栏的本插件 tab 与引导页入口一并撤除；宿主侧栏角标与内嵌执行列表保留。重新打开请回到本页。'),
 	position: schemastery.union(['left', 'right']).default('left').volatile().description('面板位置：左侧贴会话区，或停靠到宿主右侧栏。'),
 	recentHidden: schemastery.boolean().default(false).volatile().description('隐藏「最近历史」整段。'),
 	recentCollapsible: schemastery.boolean().default(true).volatile().description('「最近历史」可否折叠。'),
 	interactionPrompt: schemastery.boolean().default(true).volatile().description('需要交互满 30 秒无人应答时自动浮出提醒浮层。'),
+	sidebarEntryEnabled: schemastery.boolean().default(true).volatile().description('在宿主左侧栏显示「活动会话」入口（点击打开三状态明细弹窗）。关闭后入口行隐藏，窗格与内嵌执行列表不受影响。'),
 })
 
 const API_PATH = '/dsh-activity-pane/api'
