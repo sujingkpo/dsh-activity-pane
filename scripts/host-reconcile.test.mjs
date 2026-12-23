@@ -29,8 +29,10 @@ function createTable(initial = {}) {
 function createHost({ sessions = [], persistence = {}, ackSeed = {} } = {}) {
 	const ackTable = createTable(ackSeed);
 	const handlers = new Map();
+	const routeKinds = new Map();
 	const events = new Map();
 	const warnings = [];
+	const effects = [];
 	const services = {
 		storageDomain: {
 			open: async (spec) => ({
@@ -57,20 +59,29 @@ function createHost({ sessions = [], persistence = {}, ackSeed = {} } = {}) {
 			return callback(child);
 		},
 		get: (name) => (name === "sessionPersistence" ? persistence.value : undefined),
-		effect: () => {},
+		effect: (callback, label) => {
+			const dispose = callback();
+			effects.push({ label, dispose });
+			return dispose;
+		},
 		on: (event, handler) => {
 			if (!events.has(event)) events.set(event, []);
 			events.get(event).push(handler);
 			return () => {};
 		},
 		webServer: {
-			register: ({ path, handler }) => {
-				handlers.set(path, handler);
+			register: (route) => {
+				handlers.set(route.path, route.handler);
+				routeKinds.set(route.path, route.kind);
+				return () => {
+					handlers.delete(route.path);
+					routeKinds.delete(route.path);
+				};
 			},
 		},
 		connection: { requestRejection: () => undefined },
 	};
-	return { ctx, ackTable, handlers, events, warnings };
+	return { ctx, ackTable, handlers, routeKinds, events, warnings, effects };
 }
 
 async function emit(runtime, event, ...args) {
@@ -114,6 +125,29 @@ async function callApi(handler, { method, url, body }) {
 	await Promise.resolve(handler(req, res));
 	await responded;
 	return { status: res.status, body: res.payload === "" ? null : JSON.parse(res.payload) };
+}
+
+function apiHandlerFor(runtime, path) {
+	const handler = runtime.handlers.get(path);
+	assert.equal(typeof handler, "function", `缺少 API 路由 ${path}`);
+	return handler;
+}
+
+// API 路由必须以 exact kind 逐端点注册并由 ctx.effect 回收；否则重装会因旧路由残留而启动失败。
+{
+	const runtime = createHost();
+	const stop = apply(runtime.ctx);
+	const apiPaths = ["/dsh-live-sessions/api/ack", "/dsh-live-sessions/api/acks", "/dsh-live-sessions/api/acks/stream"];
+	assert.deepEqual([...runtime.handlers.keys()].sort(), apiPaths);
+	for (const path of apiPaths) {
+		assert.equal(runtime.routeKinds.get(path), "exact", `${path} 应注册为 exact 路由`);
+	}
+	const effect = runtime.effects.find((item) => item.label === "dsh-live-sessions: API routes");
+	assert.equal(typeof effect?.dispose, "function", "路由注册应返回释放函数并交给 ctx.effect");
+	effect.dispose();
+	assert.equal(runtime.handlers.size, 0, "释放 effect 后三条路由应全部注销");
+	assert.equal(typeof stop, "function");
+	stop();
 }
 
 // 启动对账：删除不在会话列表中的孤儿，保留在线会话。
@@ -186,8 +220,8 @@ async function callApi(handler, { method, url, body }) {
 	});
 	apply(runtime.ctx);
 	assert.equal(name, "dsh-live-sessions");
-	await settle(() => runtime.handlers.has("/dsh-live-sessions/api"), "应注册 HTTP 路由");
-	const handler = runtime.handlers.get("/dsh-live-sessions/api");
+	await settle(() => runtime.handlers.has("/dsh-live-sessions/api/ack"), "应注册 HTTP 路由");
+	const handler = apiHandlerFor(runtime, "/dsh-live-sessions/api/ack");
 	const skipped = await callApi(handler, {
 		method: "POST",
 		url: "/dsh-live-sessions/api/ack",
@@ -217,7 +251,7 @@ async function callApi(handler, { method, url, body }) {
 		ackSeed: { "live-1": { lastTurnEnd: 1, ackedAt: null } },
 	});
 	apply(runtime.ctx);
-	const handler = runtime.handlers.get("/dsh-live-sessions/api");
+	const handler = apiHandlerFor(runtime, "/dsh-live-sessions/api/acks/stream");
 	const req = new EventEmitter();
 	req.method = "GET";
 	req.url = "/dsh-live-sessions/api/acks/stream";

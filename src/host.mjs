@@ -23,6 +23,7 @@ export const Config = schemastery.object({
 })
 
 const API_PATH = '/dsh-live-sessions/api'
+const API_ROUTES = [`${API_PATH}/acks`, `${API_PATH}/acks/stream`, `${API_PATH}/ack`]
 const FLUSH_INTERVAL_MS = 500
 const BODY_LIMIT_BYTES = 64 * 1024
 
@@ -229,9 +230,7 @@ export function apply(ctx) {
 		void reconcileOrphanRecords('disposed', [id])
 	})
 
-	ctx.webServer.register({
-		path: API_PATH,
-		handler(req, res) {
+	function handleApiRequest(req, res) {
 			const rejection = ctx.connection?.requestRejection?.(req)
 			if (rejection !== undefined) {
 				res.writeHead(rejection, { 'Content-Type': 'text/plain' })
@@ -297,8 +296,34 @@ export function apply(ctx) {
 			}
 			res.writeHead(404, { 'Content-Type': 'application/json' })
 			res.end(JSON.stringify({ ok: false, error: 'not found' }))
-		},
-	})
+	}
+
+	ctx.effect(() => {
+		const disposers = []
+		try {
+			for (const path of API_ROUTES) {
+				disposers.push(ctx.webServer.register({ kind: 'exact', path, handler: handleApiRequest }))
+			}
+		} catch (error) {
+			for (const dispose of disposers.splice(0)) {
+				try {
+					dispose()
+				} catch {
+					/* 清理已注册路由失败时仍抛出原始注册错误 */
+				}
+			}
+			throw error
+		}
+		return () => {
+			for (const dispose of disposers.splice(0)) {
+				try {
+					dispose()
+				} catch {
+					/* 插件卸载时保持幂等，不因单个路由释放失败中断其他清理 */
+				}
+			}
+		}
+	}, 'dsh-live-sessions: API routes')
 
 	return () => {
 		disposed = true
